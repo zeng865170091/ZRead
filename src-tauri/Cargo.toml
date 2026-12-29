@@ -1,6 +1,6 @@
 [package]
 name = "zread"
-version = "0.3.3"
+version = "0.3.4"
 description = "Local-first desktop novel reader"
 license = "GPL-3.0-only"
 edition = "2021"

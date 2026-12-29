@@ -12,7 +12,8 @@ export function normalizeReaderSettings(value:Partial<ReaderSettings>):ReaderSet
     readerWidth:number(value.readerWidth,defaults.readerWidth,480,1400),
     continuous:typeof value.continuous==='boolean'?value.continuous:defaults.continuous,
     shortcuts:typeof value.shortcuts==='boolean'?value.shortcuts:defaults.shortcuts,
-    autoScrollSpeed:number(value.autoScrollSpeed,defaults.autoScrollSpeed,10,180)
+    autoScrollSpeed:number(value.autoScrollSpeed,defaults.autoScrollSpeed,10,180),
+    sidebarWidth:number(value.sidebarWidth,defaults.sidebarWidth,220,520)
   }
 }
 export function fontCss(font:ReaderFont):string{

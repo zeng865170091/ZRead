@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { bookProgress, recentBooks, type Book,type ReadingHistoryEntry } from './models'
 const props = defineProps<{ books: Book[]; activeBookId: string; busy: boolean; sourceCount: number;history:ReadingHistoryEntry[] }>()
 import {canOpenHistory} from './readingExperience'
+import {SHELF_PAGE_SIZE,pageCount,pageItems} from './workbench'
 import {filteredBooks,shelfGroups,type ShelfSort} from './libraryTools'
 const emit = defineEmits<{ open: [book: Book]; remove: [book: Book]; import: []; sources: []; search: []; group: [book:Book,value:string]; historyOpen:[entry:ReadingHistoryEntry];historyClear:[] }>()
 const filter = ref(''),showHistory=ref(false)
@@ -15,6 +16,10 @@ const group=ref<string|null>(null),sort=ref<ShelfSort>('recent')
 const groups=computed(()=>shelfGroups(props.books))
 watch(groups,list=>{if(group.value!==null&&group.value!==''&&!list.includes(group.value))group.value=null})
 const visible = computed(() => filteredBooks(props.books,props.activeBookId,filter.value,group.value,sort.value))
+const shelfPage=ref(1),shelfPages=computed(()=>pageCount(visible.value.length,SHELF_PAGE_SIZE))
+const pagedBooks=computed(()=>pageItems(visible.value,shelfPage.value,SHELF_PAGE_SIZE))
+watch([filter,group,sort],()=>{shelfPage.value=1})
+watch(shelfPages,max=>{shelfPage.value=Math.min(max,shelfPage.value)})
 const chapterTitle = (b: Book) => b.chapters.find(c => c.id === b.position.chapterId)?.title ?? '尚未阅读'
 const lastRead = (b: Book) => b.lastReadAt ? new Date(b.lastReadAt).toLocaleString('zh-CN', { year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit' }) : ''
 </script>
@@ -54,7 +59,7 @@ const lastRead = (b: Book) => b.lastReadAt ? new Date(b.lastReadAt).toLocaleStri
     </div>
     <p v-else-if="!visible.length" class="shelf-empty muted">没有匹配的书籍。</p>
     <div v-else class="shelf-list">
-      <article v-for="b in visible" :key="b.id" class="shelf-book">
+      <article v-for="b in pagedBooks" :key="b.id" class="shelf-book">
         <button class="shelf-book-main" @click="emit('open',b)" :aria-label="'阅读 '+b.title">
           <span class="book-symbol">{{b.kind==='local'?(b.format==='epub'?'EPUB':'TXT'):'WEB'}}</span>
           <span class="shelf-book-info"><strong>{{b.title}}</strong><small>{{b.author || (b.kind==='local'?'本地书籍':'在线书籍')}} · {{b.chapters.length}} 个阅读段</small><small class="shelf-current">{{chapterTitle(b)}}<template v-if="lastRead(b)"> · {{lastRead(b)}}</template></small></span>
@@ -64,6 +69,7 @@ const lastRead = (b: Book) => b.lastReadAt ? new Date(b.lastReadAt).toLocaleStri
         <input class="shelf-group" :value="b.group||''" :aria-label="'分组 '+b.title" maxlength="80" placeholder="未分组" @change="emit('group',b,($event.target as HTMLInputElement).value)">
         <button class="shelf-remove"  :aria-label="'移除 '+b.title" title="移除书籍" @click="emit('remove',b)">×</button>
       </article>
+      <div v-if="shelfPages>1" class="source-tools"><button :disabled="shelfPage<=1" @click="shelfPage--">上一页</button><small>{{shelfPage}} / {{shelfPages}} 页 · {{visible.length}} 本</small><button :disabled="shelfPage>=shelfPages" @click="shelfPage++">下一页</button></div>
     </div>
   </section>
 </template>

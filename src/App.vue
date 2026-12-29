@@ -21,6 +21,7 @@ import {makeHistory,addHistory,canOpenHistory,updateHistory,captureTextOffset,sc
 import {createBackup,sourceExport} from './backup'
 import {readBackupFile,downloadLocalJson} from './backupFile'
 import {bodySize,hasBody} from './bodyStore'
+import {CHAPTER_PAGE_SIZE,filteredChapters,pageCount,pageItems,pageForIndex,clampSidebar} from './workbench'
 import { matchesKnownBook, refreshDirectory, switchBookSource, cacheTargets, clearOnlineCache } from './bookMaintenance'
 import {makeBookmark,searchCachedText,type TextMatch} from './libraryTools'
 import {normalizeReaderSettings,fontCss,type ReaderSettings} from './readerSettings'
@@ -69,6 +70,40 @@ let snapshotFailed=false
 const book = computed(() => state.value.books.find(b => b.id === state.value.activeBookId))
 const chapterIndex = computed(() => book.value?.chapters.findIndex(c => c.id === book.value?.position.chapterId) ?? -1)
 const chapter = computed(() => book.value?.chapters[chapterIndex.value])
+const chapterQuery=ref(''),chapterPage=ref(1),sidebarPreview=ref<number>(),sidebarResizeStart=ref<{x:number;width:number}>()
+const chapterFiltered=computed(()=>filteredChapters(book.value?.chapters??[],chapterQuery.value))
+const chapterPages=computed(()=>pageCount(chapterFiltered.value.length,CHAPTER_PAGE_SIZE))
+const chapterRows=computed(()=>pageItems(chapterFiltered.value,chapterPage.value,CHAPTER_PAGE_SIZE))
+watch(()=>book.value?.id,()=>{chapterQuery.value='';chapterPage.value=pageForIndex(chapterIndex.value,CHAPTER_PAGE_SIZE)})
+watch(chapterQuery,()=>{chapterPage.value=chapterQuery.value.trim()?1:pageForIndex(chapterIndex.value,CHAPTER_PAGE_SIZE)})
+watch(chapterPages,max=>{chapterPage.value=Math.min(max,chapterPage.value)})
+watch(chapterIndex,()=>{if(!chapterQuery.value.trim())chapterPage.value=pageForIndex(chapterIndex.value,CHAPTER_PAGE_SIZE)})
+function revealCurrentChapter(){
+  chapterQuery.value='';chapterPage.value=pageForIndex(chapterIndex.value,CHAPTER_PAGE_SIZE)
+  void nextTick().then(()=>document.querySelector('.chapter-row.selected')?.scrollIntoView({block:'nearest'}))
+}
+function startSidebarResize(e:PointerEvent){
+  if(e.button!==0)return
+  stopAutoScroll();restoring=true
+  const target=e.currentTarget as HTMLDivElement
+  sidebarResizeStart.value={x:e.clientX,width:document.querySelector('.sidebar')?.getBoundingClientRect().width??state.value.settings.sidebarWidth}
+  target.setPointerCapture(e.pointerId);e.preventDefault()
+}
+function moveSidebarResize(e:PointerEvent){
+  const start=sidebarResizeStart.value;if(!start)return
+  sidebarPreview.value=clampSidebar(start.width+e.clientX-start.x)
+}
+async function finishSidebarResize(){
+  if(!sidebarResizeStart.value)return
+  sidebarResizeStart.value=undefined
+  const width=sidebarPreview.value;sidebarPreview.value=undefined
+  if(width!==undefined)await changeSettings({sidebarWidth:width})
+  else restoring=false
+}
+function keyboardSidebar(e:KeyboardEvent){
+  if(e.key!=='ArrowLeft'&&e.key!=='ArrowRight')return
+  e.preventDefault();void changeSettings({sidebarWidth:clampSidebar(state.value.settings.sidebarWidth+(e.key==='ArrowRight'?20:-20))})
+}
 const visibleChapters=computed(()=>renderIndices.value.flatMap(index=>{
   const c=book.value?.chapters[index]
   return c?[{index,c}]:[]
@@ -827,7 +862,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <main :class="['app', state.settings.theme, state.settings.layout]">
+  <main :class="['app', state.settings.theme, state.settings.layout]" :style="{'--sidebar-width':(sidebarPreview??state.settings.sidebarWidth)+'px'}">
     <header class="top">
       <strong>ZRead</strong>
       <button @click="showShelf" :class="{selected:screen==='shelf'}" :disabled="!ready">书架</button>
@@ -876,8 +911,15 @@ onUnmounted(() => {
               <div v-for="r in switchCandidates" :key="r.sourceId+r.url" class="source-tools"><small>{{currentSource(r.sourceId)?.name}}</small><button :disabled="!!maintenance||busy" @click="changeSource(r)">换到此源</button></div>
             </div>
           </section>
-          <div v-if="book" class="section-title">章节（{{book.chapters.length}}）</div>
-          <button v-for="c in book?.chapters" :key="c.id" class="chapter-row" :class="{selected:c.id===chapter?.id}" @click="chooseBook(book!,c.id,false)">{{c.title}} <small v-if="hasBody(c)">✓</small></button>
+          <template v-if="book">
+            <div class="chapter-controls">
+            <div class="section-title">章节（{{book.chapters.length}}） <button @click="revealCurrentChapter">定位当前</button></div>
+            <input v-model="chapterQuery" aria-label="筛选章节" placeholder="筛选章节标题" class="chapter-filter">
+            <p v-if="chapterQuery" class="muted">匹配 {{chapterFiltered.length}} 章</p>
+            <div v-if="chapterPages>1" class="source-tools"><button :disabled="chapterPage<=1" @click="chapterPage--">上一页</button><small>{{chapterPage}} / {{chapterPages}}</small><button :disabled="chapterPage>=chapterPages" @click="chapterPage++">下一页</button></div>
+            </div>
+            <button v-for="c in chapterRows" :key="c.id" class="chapter-row" :class="{selected:c.id===chapter?.id}" :title="c.title" @click="chooseBook(book!,c.id,false)">{{c.title}} <small v-if="hasBody(c)">✓</small></button>
+          </template>
         </template>
         <template v-if="tab==='sources'">
           <div class="section-title">书源 {{enabledCount}}/{{state.sources.length}} <div class="source-tools"><button :disabled="editorBusy()" @click="openSourceEditor()">新建</button><button :disabled="editorBusy()" @click="sourceInput?.click()">＋ JSON</button></div></div>
@@ -947,6 +989,7 @@ onUnmounted(() => {
           </template>
         </template>
       </aside>
+      <div v-if="state.settings.layout==='workbench'" class="sidebar-resize" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" :aria-valuenow="sidebarPreview??state.settings.sidebarWidth" aria-valuemin="220" aria-valuemax="520" tabindex="0" @pointerdown="startSidebarResize" @pointermove="moveSidebarResize" @pointerup="finishSidebarResize" @pointercancel="finishSidebarResize" @keydown="keyboardSidebar"></div>
       <section class="editor">
         <div class="editor-toolbar">
           <button @click="move(-1)" :disabled="chapterIndex<=0">‹ 上一章</button>
@@ -1001,15 +1044,16 @@ onUnmounted(() => {
         <label>字体 <select :value="state.settings.font" @change="changeSettings({font:($event.target as HTMLSelectElement).value as ReaderSettings['font']})"><option value="mono">等宽／工作台</option><option value="sans">无衬线</option><option value="serif">衬线</option></select></label>
         <label>字号 <input aria-label="设置字号" type="number" min="12" max="36" :value="state.settings.fontSize" @change="changeSettings({fontSize:Number(($event.target as HTMLInputElement).value)})"></label>
         <label>行距 <input aria-label="设置行距" type="number" min="1.2" max="2.8" step=".1" :value="state.settings.lineHeight" @change="changeSettings({lineHeight:Number(($event.target as HTMLInputElement).value)})"></label>
+        <label>侧栏宽度 <input aria-label="设置侧栏宽度" type="number" min="220" max="520" step="20" :value="state.settings.sidebarWidth" @change="changeSettings({sidebarWidth:Number(($event.target as HTMLInputElement).value)})"></label>
         <label>正文宽度 <input aria-label="设置正文宽度" type="number" min="480" max="1400" step="40" :value="state.settings.readerWidth" @change="changeSettings({readerWidth:Number(($event.target as HTMLInputElement).value)})"></label>
         <label>自动滚屏速度(px/s) <input aria-label="滚屏速度" type="number" min="10" max="180" step="5" :value="state.settings.autoScrollSpeed" @change="changeSettings({autoScrollSpeed:Number(($event.target as HTMLInputElement).value)})"></label>
         <label><input type="checkbox" :checked="state.settings.shortcuts" @change="changeSettings({shortcuts:($event.target as HTMLInputElement).checked})"> 启用应用内阅读快捷键</label>
         <p class="muted">Alt+←/→ 切章；PageUp/PageDown 滚动；Ctrl+F 检索；Ctrl+B 切换精简阅读；Esc 恢复。仅应用内生效。</p>
-        <button @click="changeSettings({fontSize:17,lineHeight:1.8,readerWidth:840,font:'mono',theme:'dark',shortcuts:true,autoScrollSpeed:45})">恢复默认排版</button>
+        <button @click="changeSettings({fontSize:17,lineHeight:1.8,readerWidth:840,font:'mono',theme:'dark',shortcuts:true,autoScrollSpeed:45,sidebarWidth:280})">恢复默认排版</button>
       </section>
     </div>
     <div v-if="showAbout"  class="about-overlay" @click.self="showAbout=false">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.3 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.4 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>

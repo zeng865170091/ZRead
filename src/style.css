@@ -42,3 +42,27 @@ button.primary{background:var(--accent);color:white}button.primary:hover:not(:di
 .history-row{display:flex;align-items:center;justify-content:space-between;border-top:1px solid var(--border);gap:12px;padding:8px 0}
 .history-row>div{display:grid;gap:4px;min-width:0;overflow-wrap:anywhere}
 .history-row button{flex-shrink:0}
+/* Deliberately plain editor-like PC layout, with keyboard/pointer resizing. */
+.sidebar{width:var(--sidebar-width,280px);max-width:48%}
+.sidebar-resize{width:5px;flex:none;background:var(--border);cursor:col-resize;touch-action:none;outline:none}
+.sidebar-resize:hover,.sidebar-resize:focus-visible{background:var(--accent)}
+.chapter-filter{width:100%;margin-bottom:4px}
+.top,.editor-toolbar{gap:4px}
+.editor-toolbar .title{min-width:80px}
+.top button,.editor-toolbar button{white-space:nowrap}
+@media(max-width:760px){
+ .top,.editor-toolbar{flex-wrap:wrap;min-height:34px;padding:4px 6px}
+ .editor-toolbar .title{order:-1;flex-basis:100%;font-size:12px}
+ .editor-toolbar label{font-size:12px}
+ .top button,.editor-toolbar button{padding:4px 6px}
+ .top .grow{display:none}
+ .sidebar{max-width:45%;padding:5px}
+ .reader{padding:10px 12px}
+ .shelf-header{gap:12px;align-items:flex-start;flex-wrap:wrap}
+ .shelf-actions{flex-wrap:wrap}
+ .about-panel{padding:12px}
+}
+@media(max-width:480px){.activity{width:34px}.activity button{font-size:16px}.reader{padding:8px}.shelf-progress{display:none}}
+.chapter-controls{position:sticky;top:-8px;background:var(--panel);z-index:2;padding:2px 0 6px;border-bottom:1px solid var(--border)}
+.chapter-row{scroll-margin-top:115px}
+@media(max-width:760px){.chapter-controls{top:-5px}}
