@@ -1,0 +1,21 @@
+[package]
+name = "zread"
+version = "0.1.0"
+description = "Local-first desktop novel reader"
+edition = "2021"
+
+[lib]
+name = "zread_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde_json = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "stream"] }
+tokio = { version = "1", features = ["net", "time"] }
+encoding_rs = "0.8"
+url = "2"
