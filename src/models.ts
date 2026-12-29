@@ -4,9 +4,10 @@ export interface Book {
   sourceId?: string; url?: string; chapters: Chapter[]; lastReadAt?: number;
   position: { chapterId: string; ratio: number; anchor?: 'section' };
 }
+export interface SourceHealth {checkedAt:number;durationMs:number;outcome:'result'|'empty'|'error';count:number;message?:string}
 export interface Source {
   id: string; name: string; group: string; origin: string; enabled: boolean;
-  raw: Record<string, unknown>; problems: string[];
+  raw: Record<string, unknown>; problems: string[]; health?:SourceHealth;
 }
 export interface SearchResult { sourceId: string; title: string; author: string; url: string }
 export type Layout = 'workbench' | 'compact' | 'line'

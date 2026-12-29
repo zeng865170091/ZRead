@@ -11,21 +11,33 @@ import { searchSource, openOnlineBook, loadChapter } from './sources'
 import {importSourceFile} from './sourceImport'
 import {ensureSnapshotCapacity} from './importLimits'
 import {MAX_READER_WINDOW,extendReaderWindow,locateReadingPosition} from './continuous'
+import {ALL_GROUPS,groupOptions,filterSources,scopedSearchSources,groupSearchResults,type SourceState} from './sourceManagement'
 import { loadState, saveState, fetchHtml } from './storage'
 
 const state = ref(initialState())
 const ready = ref(false), fatal = ref(''), status = ref(''), savingError = ref('')
 type Tab = 'library'|'sources'|'search'
 const tab = ref<Tab>('library')
-const sourceFilter = ref(''), sourcePage=ref(1)
-const filteredSources=computed(()=>{const k=sourceFilter.value.trim().toLowerCase();return state.value.sources.filter(s=>!k||(s.name+' '+s.group+' '+s.origin).toLowerCase().includes(k))})
+const sourceFilter = ref(''), sourcePage=ref(1),sourceGroup=ref(ALL_GROUPS),sourceState=ref<SourceState>('all')
+const groups=computed(()=>groupOptions(state.value.sources))
+const filteredSources=computed(()=>filterSources(state.value.sources,sourceFilter.value,sourceGroup.value,sourceState.value))
 const sourceTotalPages=computed(()=>Math.max(1,Math.ceil(filteredSources.value.length/60)))
 const visibleSources=computed(()=>filteredSources.value.slice((sourcePage.value-1)*60,sourcePage.value*60))
-watch(sourceFilter,()=>{sourcePage.value=1})
+const compatibleFiltered=computed(()=>filteredSources.value.filter(s=>!s.problems.length))
+const testKeyword=ref(''),testingSourceId=ref('')
+const duplicatePolicy=ref<'skip'|'replace'>('skip')
+watch([sourceFilter,sourceGroup,sourceState],()=>{sourcePage.value=1})
 watch(sourceTotalPages,page=>{sourcePage.value=Math.min(page,sourcePage.value)})
+watch(groups,list=>{if(sourceGroup.value&&!list.some(g=>g.id===sourceGroup.value))sourceGroup.value=ALL_GROUPS;if(searchGroup.value&&!list.some(g=>g.id===searchGroup.value))searchGroup.value=ALL_GROUPS})
 const screen = ref<'shelf'|'reader'>('shelf')
 const fileInput = ref<HTMLInputElement>(), sourceInput = ref<HTMLInputElement>(), reader = ref<HTMLElement>()
 const query = ref(''), results = ref<SearchResult[]>([]), searching = ref(false), errors = ref<string[]>([])
+const searchGroup=ref(ALL_GROUPS),searchLimit=ref(40),searchDone=ref(0),searchTotal=ref(0),searchPage=ref(1)
+const availableSearchChildren=computed(()=>scopedSearchSources(state.value.sources,searchGroup.value,0).length)
+const groupedResults=computed(()=>groupSearchResults(results.value))
+const searchTotalPages=computed(()=>Math.max(1,Math.ceil(groupedResults.value.length/40)))
+const resultPage=computed(()=>groupedResults.value.slice((searchPage.value-1)*40,searchPage.value*40))
+watch(searchTotalPages,page=>{searchPage.value=Math.min(page,searchPage.value)})
 const busy = ref(false), loadingChapter = ref(false), chapterError = ref('')
 const renderIndices=ref<number[]>([]),paging=ref(false),pagingError=ref(''),pagingDirection=ref<1|-1>(1)
 const pendingChapterLoads=new Map<string,Promise<void>>()
@@ -262,44 +274,81 @@ async function addSources(event: Event) {
   if (!files.length) return
   busy.value = true
   try {
-    let map = new Map(state.value.sources.map(s => [s.id, s])); let imported = 0, rejected = 0, duplicate = 0
+    let map = new Map(state.value.sources.map(s => [s.id, s])); let imported = 0, rejected = 0, duplicate = 0, replaced=0
     const failures: string[] = []
     for (const file of files) {
       try {
         status.value='正在后台解析 '+file.name
         const parsed = await importSourceFile(file)
-        const candidate=new Map(map);let added=0,existing=0
+        const candidate=new Map(map);let added=0,existing=0,updated=0
         for(const source of parsed.sources){
-          if(candidate.has(source.id)){existing++;continue}
+          const old=candidate.get(source.id)
+          if(old){
+            if(duplicatePolicy.value==='skip'){existing++;continue}
+            // Preserve the operator's enabled/disabled decision; reset stale health.
+            candidate.set(source.id,{...source,enabled:old.enabled&&!source.problems.length});updated++;continue
+          }
           candidate.set(source.id,source);added++
         }
         ensureSnapshotCapacity({...state.value,sources:[...candidate.values()]})
-        map=candidate;imported+=added;duplicate+=existing+parsed.duplicates;rejected+=parsed.rejected
+        map=candidate;imported+=added;replaced+=updated;duplicate+=existing+parsed.duplicates;rejected+=parsed.rejected
       }catch(e){failures.push(file.name+': '+String(e instanceof Error?e.message:e))}
     }
     state.value.sources = [...map.values()]; tab.value = 'sources'
     if (screen.value === 'shelf') await openWorkspace('sources')
-    status.value = '新增 ' + imported + ' 个，跳过重复 ' + duplicate + ' 个，无效 ' + rejected + ' 个。不兼容规则保留但默认禁用。' + failures.join('；')
+    status.value = '新增 ' + imported + ' 个，更新 '+replaced+' 个，跳过重复 ' + duplicate + ' 个，无效 ' + rejected + ' 个。不兼容规则保留但默认禁用。' + failures.join('；')
   } finally { busy.value = false; persist() }
+}
+function recordHealth(source:Source,started:number,found:SearchResult[]|undefined,error?:unknown){
+  if(!state.value.sources.some(s=>s.id===source.id))return
+  source.health={checkedAt:Date.now(),durationMs:Math.max(0,Math.round(performance.now()-started)),
+    outcome:found?(found.length?'result':'empty'):'error',count:found?.length??0,
+    message:error===undefined?undefined:String(error instanceof Error?error.message:error).slice(0,300)}
+}
+function bulkEnable(enabled:boolean){
+  const selection=[...compatibleFiltered.value]
+  for(const s of selection)s.enabled=enabled
+  status.value=(enabled?'启用':'停用')+'当前筛选的 '+selection.length+' 个静态兼容书源'
+  persist()
+}
+async function testSource(source:Source){
+  const key=testKeyword.value.trim()
+  if(!key){status.value='请输入单源测试关键词';return}
+  if(source.problems.length||testingSourceId.value||searching.value)return
+  testingSourceId.value=source.id
+  const started=performance.now()
+  try{
+    const found=await searchSource({...source,enabled:true},key,fetchHtml)
+    recordHealth(source,started,found)
+    status.value=source.name+'：搜索返回 '+found.length+' 条；未验证详情和正文'
+  }catch(e){
+    recordHealth(source,started,undefined,e)
+    status.value=source.name+'：搜索失败 '+String(e instanceof Error?e.message:e)
+  }finally{testingSourceId.value='';persist()}
 }
 async function search() {
   const word = query.value.trim(); if (!word) return
-  const active = state.value.sources.filter(s => s.enabled && !s.problems.length)
-  if (!active.length) { status.value = '请先导入并启用兼容书源'; return }
+  const active=scopedSearchSources(state.value.sources,searchGroup.value,searchLimit.value)
+  if (!active.length) { status.value = '当前范围没有启用的静态兼容书源'; return }
   const generation = ++searchGeneration
-  results.value = []; errors.value = []; searching.value = true; tab.value = 'search'
+  results.value = []; errors.value = []; searching.value = true; tab.value = 'search';searchPage.value=1
+  searchDone.value=0;searchTotal.value=active.length
   let index = 0
   async function worker() {
     while (generation === searchGeneration && index < active.length) {
-      const src = active[index++]!
-      try { const found = await searchSource(src, word, fetchHtml); if (generation === searchGeneration) results.value.push(...found) }
-      catch (e) { if (generation === searchGeneration) errors.value.push(src.name + ': ' + String(e instanceof Error ? e.message : e)) }
+      const src = active[index++]!,started=performance.now()
+      try {
+        const found = await searchSource(src, word, fetchHtml)
+        if(generation===searchGeneration){results.value.push(...found);recordHealth(src,started,found)}
+      }catch(e){
+        if(generation===searchGeneration){errors.value.push(src.name + ': ' + String(e instanceof Error ? e.message : e));recordHealth(src,started,undefined,e)}
+      }finally{if(generation===searchGeneration)searchDone.value++}
     }
   }
   await Promise.all(Array.from({ length: Math.min(3, active.length) }, worker))
-  if (generation === searchGeneration) { searching.value = false; status.value = '搜索完成，共 ' + results.value.length + ' 条结果' }
+  if (generation === searchGeneration) { searching.value = false; status.value = '搜索完成，共 ' + groupedResults.value.length + ' 组结果';persist() }
 }
-function cancelSearch() { searchGeneration++; searching.value = false; status.value = '已停止剩余搜索任务' }
+function cancelSearch() { searchGeneration++; searching.value = false; status.value = '停止剩余搜索，已发请求的迟到结果不会加入书架';persist() }
 async function addOnline(result: SearchResult) {
   const src = currentSource(result.sourceId); if (!src) return
   const existing = state.value.books.find(b => b.kind === 'online' && b.sourceId === src.id && b.url === result.url)
@@ -390,20 +439,44 @@ onUnmounted(() => {
           <div class="section-title">书源 {{enabledCount}}/{{state.sources.length}} <button :disabled="busy" @click="sourceInput?.click()">＋ JSON</button></div>
           <p class="muted">支持 CSS、XPath、JSONPath、净化、GET/POST 与 UTF-8/GBK 查询；不执行 JS。静态通过不代表实际站点可用。</p>
           <input v-model="sourceFilter" aria-label="筛选书源" placeholder="筛选书源名称／分组" style="width:100%">
+          <div class="source-tools">
+            <select v-model="sourceGroup" aria-label="书源分组"><option value="">全部分组</option><option v-for="g in groups" :key="g.id" :value="g.id">{{g.label}} ({{g.count}})</option></select>
+            <select v-model="sourceState" aria-label="书源状态"><option value="all">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option><option value="unsupported">不兼容</option></select>
+            <button :disabled="!compatibleFiltered.length" @click="bulkEnable(true)">启用筛选 ({{compatibleFiltered.length}})</button>
+            <button :disabled="!compatibleFiltered.length" @click="bulkEnable(false)">停用筛选 ({{compatibleFiltered.length}})</button>
+          </div>
+          <div class="source-tools"><label>重复源 <select v-model="duplicatePolicy" aria-label="重复源导入策略"><option value="skip">跳过</option><option value="replace">更新</option></select></label><small>仅更改本地列表</small></div>
+          <input v-model="testKeyword" aria-label="单源测试关键词" placeholder="单源测试关键词" style="width:100%">
           <div v-if="sourceTotalPages>1" class="section-title"><button :disabled="sourcePage<=1" @click="sourcePage--">上一页</button><small>{{sourcePage}} / {{sourceTotalPages}}</small><button :disabled="sourcePage>=sourceTotalPages" @click="sourcePage++">下一页</button></div>
           <article v-for="s in visibleSources" :key="s.id" class="source-row">
             <div><label><input type="checkbox" v-model="s.enabled" :disabled="!!s.problems.length"> {{s.name}}</label><button @click="deleteSource(s)">×</button></div>
-            <small>{{s.group}} · {{s.origin}}</small>
+            <small>{{s.group || '未分组'}} · {{s.origin}}</small>
+            <div class="source-tools">
+              <small v-if="s.health">最近搜索：{{s.health.outcome==='result'?'返回 '+s.health.count+' 条':s.health.outcome==='empty'?'无结果':'失败'}} · {{s.health.durationMs}}ms</small>
+              <small v-else>{{s.problems.length?'静态不兼容':'静态通过／未实际搜索'}}</small>
+              <button :disabled="!!s.problems.length||!!testingSourceId||searching" @click="testSource(s)">{{testingSourceId===s.id?'测试中…':'单源测试'}}</button>
+            </div>
+            <small v-if="s.health?.message" class="error">{{s.health.message}}</small>
             <details v-if="s.problems.length"><summary>规则不兼容（{{s.problems.length}}）</summary><ul><li v-for="p in s.problems" :key="p">{{p}}</li></ul></details>
           </article>
         </template>
         <template v-if="tab==='search'">
           <div class="section-title">搜索在线书籍</div>
-          <form @submit.prevent="search" class="search"><input v-model="query" placeholder="书名／作者"><button :disabled="searching">搜索</button></form>
+          <div class="source-tools">
+            <select v-model="searchGroup" aria-label="搜索范围" :disabled="searching"><option value="">全部分组</option><option v-for="g in groups" :key="g.id" :value="g.id">{{g.label}}</option></select>
+            <select v-model.number="searchLimit" aria-label="搜索源数量" :disabled="searching"><option :value="40">前 40 个</option><option :value="100">前 100 个</option><option :value="0">全部启用</option></select>
+          </div>
+          <p class="muted">{{availableSearchChildren}} 个启用候选 · 本次最多 {{searchLimit?Math.min(searchLimit,availableSearchChildren):availableSearchChildren}} 个</p>
+          <form @submit.prevent="search" class="search"><input v-model="query" placeholder="书名／作者"><button :disabled="searching||!!testingSourceId">搜索</button></form>
           <button v-if="searching" @click="cancelSearch">取消</button>
-          <p class="muted">{{results.length}} 条 · {{errors.length}} 个源异常</p>
-          <article v-for="(result,i) in results" :key="result.sourceId+result.url+i" class="search-row"><strong>{{result.title}}</strong><small>{{result.author}} · {{currentSource(result.sourceId)?.name}}</small><button :disabled="busy" @click="addOnline(result)">加入书架</button></article>
-          <details v-if="errors.length"><summary>失败详情</summary><p v-for="(e,i) in errors" :key="i">{{e}}</p></details>
+          <p class="muted">{{searchDone}}/{{searchTotal}} 已搜索 · {{groupedResults.length}} 组书籍 · {{errors.length}} 个源异常</p>
+          <div v-if="searchTotalPages>1" class="section-title"><button :disabled="searchPage<=1" @click="searchPage--">上一页</button>{{searchPage}} / {{searchTotalPages}}<button :disabled="searchPage>=searchTotalPages" @click="searchPage++">下一页</button></div>
+          <article v-for="group in resultPage" :key="group.id" class="search-row">
+            <strong>{{group.title}}</strong><small>{{group.author || '作者未知'}} · {{group.results.length}} 个候选来源</small>
+            <div v-if="group.results.length===1"><small>{{currentSource(group.results[0]?.sourceId)?.name}}</small><button :disabled="busy" @click="addOnline(group.results[0]!)">加入书架</button></div>
+            <details v-else><summary>选择书源（不自动混合正文）</summary><div v-for="result in group.results" :key="result.sourceId+result.url" class="source-tools"><small>{{currentSource(result.sourceId)?.name}}</small><button :disabled="busy" @click="addOnline(result)">加入书架</button></div></details>
+          </article>
+          <details v-if="errors.length"><summary>失败详情</summary><p v-for="(e,i) in errors.slice(0,100)" :key="i">{{e}}</p><small v-if="errors.length>100">其余 {{errors.length-100}} 个失败源详见书源管理。</small></details>
         </template>
       </aside>
       <section class="editor">
@@ -431,7 +504,7 @@ onUnmounted(() => {
     </div>
     <footer class="status"><span v-if="savingError" class="error">{{savingError}}</span><span v-else>{{status || 'Alt+← / → 切换章节 · Esc 恢复工作台'}}</span><span class="grow"></span><span v-if="book && screen==='reader'">{{progress}}% · {{chapterIndex+1}}/{{book.chapters.length}}</span></footer>
     <div v-if="showAbout" class="about-overlay" @click.self="showAbout=false">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.2 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.3 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>
