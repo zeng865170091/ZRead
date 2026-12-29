@@ -22,14 +22,14 @@ https://github.com/LegadoTeam/legado/tree/948e54093a5efb169d466313f975dbab7b075d
 Ported/modified 2026-12-29 for ZRead. Kotlin logic was translated into
 TypeScript, using WebView DOM/XPath, JSONPath-Plus and RE2JS, with explicit
 limitations and security bounds; this is not the entire Legado engine.
-The URL and source pipeline are ZRead adaptations to the Legado contract.
+The URL and source pipeline (src/legado/requests.ts) are ZRead adaptations to the Legado AnalyzeUrl.kt and AnalyzeUrlNetworkOptions.kt contract at the same upstream revision. Only declarative, restricted GET/POST options are supported.
 No code from the license-uncertain reader-rust desktop lineage is included.
 No third-party live book sources, copyrighted novels, credentials, or
 website scripts are distributed with the app.
 
 ## Other bundled components
 
-Retained notices for Vue, Tauri API, jsonpath-plus, RE2JS are in LICENSES/.
+Retained notices for Vue, Tauri API, jsonpath-plus, RE2JS, iconv-lite, buffer, JSON5, base64-js and ieee754 are in LICENSES/.
 Rust and JavaScript dependencies are identified by Cargo.toml, package.json
 and package-lock.json; each dependency retains its applicable license and
 copyright. Full corresponding source and build instructions are available

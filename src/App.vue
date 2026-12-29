@@ -388,7 +388,7 @@ onUnmounted(() => {
         </template>
         <template v-if="tab==='sources'">
           <div class="section-title">书源 {{enabledCount}}/{{state.sources.length}} <button :disabled="busy" @click="sourceInput?.click()">＋ JSON</button></div>
-          <p class="muted">支持声明式 CSS、XPath、JSONPath 及净化规则；不执行 JS。静态通过不代表实际站点可用。</p>
+          <p class="muted">支持 CSS、XPath、JSONPath、净化、GET/POST 与 UTF-8/GBK 查询；不执行 JS。静态通过不代表实际站点可用。</p>
           <input v-model="sourceFilter" aria-label="筛选书源" placeholder="筛选书源名称／分组" style="width:100%">
           <div v-if="sourceTotalPages>1" class="section-title"><button :disabled="sourcePage<=1" @click="sourcePage--">上一页</button><small>{{sourcePage}} / {{sourceTotalPages}}</small><button :disabled="sourcePage>=sourceTotalPages" @click="sourcePage++">下一页</button></div>
           <article v-for="s in visibleSources" :key="s.id" class="source-row">
@@ -431,7 +431,7 @@ onUnmounted(() => {
     </div>
     <footer class="status"><span v-if="savingError" class="error">{{savingError}}</span><span v-else>{{status || 'Alt+← / → 切换章节 · Esc 恢复工作台'}}</span><span class="grow"></span><span v-if="book && screen==='reader'">{{progress}}% · {{chapterIndex+1}}/{{book.chapters.length}}</span></footer>
     <div v-if="showAbout" class="about-overlay" @click.self="showAbout=false">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.1 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.2 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>

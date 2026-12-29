@@ -1,6 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { initialState, type State } from './models'
 import { recheckSource } from './sources'
+import type {RequestOptions} from './legado/requests'
 let dbPromise: Promise<IDBDatabase> | undefined
 function db(): Promise<IDBDatabase> {
   if (!dbPromise) dbPromise = new Promise((resolve, reject) => {
@@ -35,7 +36,7 @@ export async function saveState(state: State|string): Promise<void> {
     tx.oncomplete = () => resolve(); tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error)
   })
 }
-export async function fetchHtml(origin: string, url: string): Promise<string> {
+export async function fetchHtml(origin: string, url: string,request?:RequestOptions): Promise<string> {
   if (!isTauri()) throw new Error('浏览器预览只支持离线阅读；在线书源请使用桌面版')
-  return invoke<string>('fetch_html', { origin, url })
+  return invoke<string>('fetch_html', { origin, url, request })
 }
