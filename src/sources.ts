@@ -3,7 +3,8 @@ import {MAX_SOURCE_RECORDS} from './importLimits'
 import {compileSearchRequest,safeHeaders,compileResourceRequest,normalizeResourceReference,type RequestOptions,type RequestPlan} from './legado/requests'
 export {compileSearchRequest} from './legado/requests'
 import type { Book, Chapter, Source, SearchResult } from './models'
-import { parseResponse, listRule, valueRule, cleanText, inspectRule, assertDeclarative, type Context } from './legado/rules'
+import { parseResponse, cleanText, assertDeclarative, type Context } from './legado/rules'
+import {hasScript,splitPureScript,inspectScriptRule,scriptScope,valueRuleAsync,listRuleAsync,scriptUrl,type ScriptScope} from './legado/scriptRules'
 type Dict = Record<string, unknown>
 type FetchHtml = (origin: string, url: string,options?:RequestOptions) => Promise<string>
 const obj = (v: unknown): Dict => {
@@ -26,23 +27,29 @@ export function compileSearchUrl(base:string,template:string,keyword:string,page
   if(plan.options.method!=='GET')throw new Error('使用请求计划处理 POST')
   return plan.url
 }
-export function inspectSource(raw: Dict): string[] {
+const scriptFields:Record<string,string[]>={ruleSearch:['bookList','name','author','bookUrl'],ruleBookInfo:['init','name','author','tocUrl'],ruleToc:['chapterList','chapterName','chapterUrl','nextTocUrl'],ruleContent:['content','nextContentUrl']}
+export function sourceHasPureScript(raw:Dict):boolean{
+  return hasScript(str(raw.searchUrl))||Object.entries(scriptFields).some(([group,keys])=>keys.some(k=>hasScript(str(obj(raw[group])[k]))))
+}
+export function inspectSource(raw: Dict,scriptAllowed=false): string[] {
   const problems: string[] = []
   if (raw.bookSourceType !== undefined && raw.bookSourceType !== 0 && raw.bookSourceType !== '0') problems.push('仅支持文本书源')
   for (const k of ['loginUrl', 'loginCheckJs', 'jsLib', 'loginUi']) if (raw[k] && raw[k] !== '{}' && raw[k] !== 'null') problems.push('暂不支持 ' + k)
-  try { safeHeaders(raw.header,str(raw.bookSourceUrl)); compileSearchRequest(str(raw.bookSourceUrl),str(raw.searchUrl),'test',1,raw.header) }catch(e){problems.push('搜索 URL: '+String(e instanceof Error?e.message:e))}
+  try {
+    safeHeaders(raw.header,str(raw.bookSourceUrl))
+    const search=str(raw.searchUrl)
+    if(hasScript(search)){
+      if(!scriptAllowed)throw new Error('含 JS：需要在此书源显式允许纯脚本沙箱')
+      if(!splitPureScript(search))throw new Error('无法识别搜索 URL JS')
+    }else compileSearchRequest(str(raw.bookSourceUrl),search,'test',1,raw.header)
+  }catch(e){problems.push('搜索 URL: '+String(e instanceof Error?e.message:e))}
   for (const [group, keys] of Object.entries(ruleKeys)) {
     const r = obj(raw[group]); for (const key of keys) if (!str(r[key])) problems.push(group + '.' + key + ' 缺失')
   }
-  for(const [group,keys] of Object.entries({
-    ruleSearch:['bookList','name','author','bookUrl'],
-    ruleBookInfo:['init','name','author','tocUrl'],
-    ruleToc:['chapterList','chapterName','chapterUrl','nextTocUrl'],
-    ruleContent:['content','nextContentUrl']
-  }))for(const key of keys){
+  for(const [group,keys] of Object.entries(scriptFields))for(const key of keys){
     const value=str(obj(raw[group])[key])
     if(value){
-      try {inspectRule(value,['bookList','chapterList','init'].includes(key)?'list':'value')}
+      try {inspectScriptRule(value,['bookList','chapterList','init'].includes(key)?'list':'value',scriptAllowed)}
       catch(e){problems.push(group+'.'+key+': '+String(e instanceof Error?e.message:e))}
     }
   }
@@ -76,23 +83,31 @@ export function importSources(text: string): { sources: Source[]; rejected: numb
 }
 /** Recheck stored rules on upgrade without automatically enabling old disabled sources. */
 export function recheckSource(source:Source):Source{
-  const problems=inspectSource(source.raw)
+  const problems=inspectSource(source.raw,source.scriptAllowed===true)
   return {...source,raw:markRaw(source.raw),problems,enabled:source.enabled&&!problems.length}
 }
 const requireSupported = (source: Source) => { if (!source.enabled || source.problems.length) throw new Error('该书源未启用或规则不兼容') }
 export async function searchSource(source: Source, keyword: string, fetch: FetchHtml): Promise<SearchResult[]> {
   requireSupported(source)
-  return searchPage(source,compileSearchRequest(str(source.raw.bookSourceUrl),str(source.raw.searchUrl),keyword,1,source.raw.header),fetch)
+  const scope=scriptScope(source.scriptAllowed===true,{key:keyword,page:1,baseUrl:source.origin})
+  return searchPage(source,await searchRequest(source,keyword,1,scope),fetch,scope)
 }
-async function searchPage(source:Source,plan:RequestPlan,fetch:FetchHtml):Promise<SearchResult[]>{
-  const url=plan.url
+async function searchRequest(source:Source,keyword:string,page:number,scope:ScriptScope):Promise<RequestPlan>{
+  scope.key=keyword;scope.page=page;scope.baseUrl=source.origin
+  return compileSearchRequest(str(source.raw.bookSourceUrl),await scriptUrl(str(source.raw.searchUrl),scope),keyword,page,source.raw.header)
+}
+async function searchPage(source:Source,plan:RequestPlan,fetch:FetchHtml,scope:ScriptScope):Promise<SearchResult[]>{
+  const url=plan.url;scope.baseUrl=url
   const d = parseResponse(await fetch(source.origin, url,plan.options)); const rule = obj(source.raw.ruleSearch)
   let rejected=0
-  const results=listRule(d, str(rule.bookList)).slice(0,100).flatMap(el => {
-    const title = valueRule(el, str(rule.name)); const link = valueRule(el, str(rule.bookUrl))
-    if (!title || !link) return []
-    try { return [{ sourceId: source.id, title, author: valueRule(el, str(rule.author)), url: allowedUrl(url, link) }] } catch { rejected++;return [] }
-  })
+  const results:SearchResult[]=[]
+  for(const el of (await listRuleAsync(d,str(rule.bookList),scope)).slice(0,100)){
+    if(scope.active&&!scope.active())break
+    const title=await valueRuleAsync(el,str(rule.name),scope),link=await valueRuleAsync(el,str(rule.bookUrl),scope)
+    if(!title||!link)continue
+    const author=await valueRuleAsync(el,str(rule.author),scope)
+    try{results.push({sourceId:source.id,title,author,url:allowedUrl(url,link)})}catch{rejected++}
+  }
   if(!results.length&&rejected)throw new Error('搜索结果地址未通过同源或 URL 参数检查')
   return results
 }
@@ -100,14 +115,15 @@ export async function searchSourcePages(source:Source,keyword:string,fetch:Fetch
   requireSupported(source)
   const results:SearchResult[]=[],seen=new Set<string>(),seenPlan=new Set<string>()
   let pages=0
+  const scope=scriptScope(source.scriptAllowed===true,{key:keyword,baseUrl:source.origin,active})
   const limit=Math.min(3,Math.max(1,Number.isInteger(maxPages)?maxPages:1))
   for(let page=1;page<=limit&&active();page++){
     try{
-      const plan=compileSearchRequest(str(source.raw.bookSourceUrl),str(source.raw.searchUrl),keyword,page,source.raw.header)
+      const plan=await searchRequest(source,keyword,page,scope)
       const key=JSON.stringify(plan)
       if(seenPlan.has(key))break // no explicit pagination, do not refetch
       seenPlan.add(key)
-      const found=await searchPage(source,plan,fetch)
+      const found=await searchPage(source,plan,fetch,scope)
       if(!active())break
       pages++
       let additions=0
@@ -131,17 +147,18 @@ export type OnlineStage='detail'|'toc'
 export async function openOnlineBook(source: Source, result: SearchResult, fetch: FetchHtml,onStage?:(stage:OnlineStage,summary:string)=>void): Promise<Book> {
   requireSupported(source)
   let url = allowedUrl(source.origin, result.url)
+  const scope=scriptScope(source.scriptAllowed===true,{baseUrl:url.split(/,\s*\{/)[0]})
   let d = await fetchResource(source,url,fetch)
   const info = obj(source.raw.ruleBookInfo)
   const init=str(info.init);let detail:Context=d
   if(init){
-    const selected=listRule(d,init);if(!selected.length)throw new Error('书籍详情初始化规则未匹配')
+    const selected=await listRuleAsync(d,init,scope);if(!selected.length)throw new Error('书籍详情初始化规则未匹配')
     detail=selected[0]!
   }
-  const title = valueRule(detail, str(info.name)) || result.title
-  const author = valueRule(detail, str(info.author)) || result.author
+  const title = (await valueRuleAsync(detail, str(info.name),scope)) || result.title
+  const author = (await valueRuleAsync(detail, str(info.author),scope)) || result.author
   onStage?.('detail',title+(author?' · '+author:''))
-  const toc = valueRule(detail, str(info.tocUrl))
+  const toc = (await valueRuleAsync(detail, str(info.tocUrl),scope))
   if (toc) { const next = allowedUrl(url, toc); if (next !== url) { url = next; d = await fetchResource(source,url,fetch) } }
   const rule = obj(source.raw.ruleToc); const dedup = new Set<string>(),visited=new Set<string>()
   const chapters: Chapter[] = []
@@ -151,15 +168,16 @@ export async function openOnlineBook(source: Source, result: SearchResult, fetch
   for(let page=0;page<16;page++){
     if(visited.has(url))throw new Error('目录分页出现循环')
     visited.add(url)
-    for(const el of listRule(d,str(rule.chapterList))){
-      const name=valueRule(el,str(rule.chapterName));const href=valueRule(el,str(rule.chapterUrl))
+    scope.baseUrl=url.split(/,\s*\{/)[0]
+    for(const el of await listRuleAsync(d,str(rule.chapterList),scope)){
+      const name=(await valueRuleAsync(el,str(rule.chapterName),scope));const href=(await valueRuleAsync(el,str(rule.chapterUrl),scope))
       if(!name||!href)continue
       try{
         const u=allowedUrl(url,href);if(dedup.has(u))continue;dedup.add(u)
         chapters.push({id:u,title:name,url:u})
       }catch{/* Reject cross-origin or malformed book URLs. */}
     }
-    const next=valueRule(d,str(rule.nextTocUrl))
+    const next=(await valueRuleAsync(d,str(rule.nextTocUrl),scope))
     const links=next.split('\n').map(s=>s.trim()).filter(Boolean)
     for(const link of links){
       const target=allowedUrl(url,link)
@@ -182,6 +200,7 @@ export async function loadChapter(source: Source, chapter: Chapter, fetch: Fetch
   const rule=obj(source.raw.ruleContent)
   const parts:string[]=[];const visited=new Set<string>()
   let url=allowedUrl(source.origin,chapter.url||'')
+  const scope=scriptScope(source.scriptAllowed===true,{baseUrl:url.split(/,\s*\{/)[0]})
   const boundary=nextChapterUrl?allowedUrl(source.origin,nextChapterUrl):''
   const known=new Set((knownChapters??[]).map(ref=>allowedUrl(source.origin,ref)))
   const queue:string[]=[]
@@ -189,12 +208,13 @@ export async function loadChapter(source: Source, chapter: Chapter, fetch: Fetch
   for(let page=0;page<8;page++){
     if(visited.has(url))throw new Error('正文分页出现循环')
     visited.add(url)
+    scope.baseUrl=url.split(/,\s*\{/)[0]
     const d=await fetchResource(source,url,fetch)
-    const content=valueRule(d,str(rule.content))
+    const content=(await valueRuleAsync(d,str(rule.content),scope))
     if(!content)throw new Error('正文为空，请核对书源规则')
     total+=content.length;if(total>2*1024*1024)throw new Error('正文分页内容超过上限')
     parts.push(content)
-    const next=valueRule(d,str(rule.nextContentUrl))
+    const next=(await valueRuleAsync(d,str(rule.nextContentUrl),scope))
     if(!next&&!queue.length)break
     const links=next.split('\n').map(s=>s.trim()).filter(Boolean)
     if(links.length>1&&!knownChapters)throw new Error('缺少完整目录，无法安全判断多地址正文分页')

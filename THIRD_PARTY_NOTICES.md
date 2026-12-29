@@ -37,3 +37,5 @@ in this public repository, https://github.com/zeng865170091/ZRead .
 The GitHub Actions artifact is associated with its exact source commit.
 
 - fflate 0.8.4 (MIT), bounded local EPUB ZIP extraction; see LICENSES/fflate-MIT.txt.
+
+- QuickJS-Emscripten 0.32.0, @jitl/quickjs-wasmfile-release-sync and @jitl/quickjs-ffi-types (MIT; bundled QuickJS by Fabrice Bellard and Charlie Gordon; combined license notices in LICENSES/). Runs opted-in pure source scripts in a separate WASM worker without host functions.

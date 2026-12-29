@@ -8,7 +8,7 @@ const licenseTexts=import.meta.glob('../LICENSES/*.txt',{eager:true,query:'?raw'
 const showAbout=ref(false),showSettings=ref(false)
 import { importTxt } from './local'
 import {importEpub} from './epub'
-import { searchSource, searchSourcePages, openOnlineBook, loadChapter } from './sources'
+import { searchSource, searchSourcePages, openOnlineBook, loadChapter, recheckSource, sourceHasPureScript } from './sources'
 import {importSourceFile} from './sourceImport'
 import {ensureSnapshotCapacity} from './importLimits'
 import {MAX_READER_WINDOW,extendReaderWindow,locateReadingPosition} from './continuous'
@@ -365,6 +365,17 @@ async function testSource(source:Source){
   }finally{testingSourceId.value='';persist()}
 }
 
+
+function togglePureScript(source:Source){
+  if(editorBusy()||!sourceHasPureScript(source.raw))return
+  const allow=!source.scriptAllowed
+  if(allow&&!window.confirm('仅允许这个书源的纯 JS 在隔离沙箱中运行？沙箱无 Java、文件、网络或系统接口，设有时间和内存限制，复杂规则仍可能失败。'))return
+  const candidate=recheckSource({...source,scriptAllowed:allow,health:undefined,diagnostic:undefined})
+  state.value.sources=state.value.sources.map(s=>s===source?candidate:s)
+  diagnosticResults.value=[];diagnosticSourceId.value=''
+  status.value=allow?'已允许此书源的纯 JS；若静态检查通过，可手动启用书源':'已撤回此书源的 JS 权限'
+  persist()
+}
 function editorBusy(){return !!testingSourceId.value||searching.value||!!maintenance.value||busy.value}
 function openSourceEditor(source?:Source){
   if(editorBusy())return
@@ -704,7 +715,7 @@ onUnmounted(() => {
         </template>
         <template v-if="tab==='sources'">
           <div class="section-title">书源 {{enabledCount}}/{{state.sources.length}} <div class="source-tools"><button :disabled="editorBusy()" @click="openSourceEditor()">新建</button><button :disabled="editorBusy()" @click="sourceInput?.click()">＋ JSON</button></div></div>
-          <p class="muted">支持 CSS、XPath、JSONPath、净化、GET/POST 与 UTF-8/GBK 查询；不执行 JS。静态通过不代表实际站点可用。</p>
+          <p class="muted">支持 CSS、XPath、JSONPath、GET/POST 与 UTF-8/GBK；纯 JS 仅在单源显式允许后进入隔离沙箱。静态通过不代表实际站点可用。</p>
           <input v-model="sourceFilter" aria-label="筛选书源" placeholder="筛选书源名称／分组" style="width:100%">
           <div class="source-tools">
             <select v-model="sourceGroup" aria-label="书源分组"><option value="">全部分组</option><option v-for="g in groups" :key="g.id" :value="g.id">{{g.label}} ({{g.count}})</option></select>
@@ -718,6 +729,7 @@ onUnmounted(() => {
           <article v-for="s in visibleSources" :key="s.id" class="source-row">
             <div><label><input type="checkbox" v-model="s.enabled" @change="persist" :disabled="!!s.problems.length||!!maintenance"> {{s.name}}</label><span><button :disabled="editorBusy()" @click="openSourceEditor(s)">编辑</button><button :disabled="editorBusy()" @click="deleteSource(s)">×</button></span></div>
             <small>{{s.group || '未分组'}} · {{s.origin}}</small>
+            <div v-if="sourceHasPureScript(s.raw)" class="source-tools"><small>{{s.scriptAllowed?'已允许纯 JS 沙箱':'JS 默认禁用'}}</small><button :disabled="editorBusy()" @click="togglePureScript(s)">{{s.scriptAllowed?'撤回 JS':'允许纯 JS'}}</button></div>
             <div class="source-tools">
               <small v-if="s.health">最近搜索：{{s.health.outcome==='result'?'返回 '+s.health.count+' 条':s.health.outcome==='empty'?'无结果':'失败'}} · {{s.health.durationMs}}ms</small>
               <small v-else>{{s.problems.length?'静态不兼容':'静态通过／未实际搜索'}}</small>
@@ -817,7 +829,7 @@ onUnmounted(() => {
       </section>
     </div>
     <div v-if="showAbout"  class="about-overlay" @click.self="showAbout=false">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.9 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.0 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>
