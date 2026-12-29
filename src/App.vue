@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { initialState, bookProgress, type Book, type SearchResult, type Source, type Layout, type Bookmark, type ReadingHistoryEntry, type State } from './models'
+import { initialState, bookProgress, type Book, type SearchResult, type Source, type Layout, type Bookmark, type ReadingHistoryEntry, type State, type Chapter } from './models'
 import BookShelf from './BookShelf.vue'
 import gplLicense from '../LICENSE?raw'
 import thirdParty from '../THIRD_PARTY_NOTICES.md?raw'
@@ -14,12 +14,13 @@ import {importSourceFile} from './sourceImport'
 import {ensureSnapshotCapacity} from './importLimits'
 import {MAX_READER_WINDOW,extendReaderWindow,locateReadingPosition} from './continuous'
 import {ALL_GROUPS,groupOptions,filterSources,scopedSearchSources,groupSearchResults,type SourceState} from './sourceManagement'
-import { loadState, saveState, saveReadingProgress, fetchHtml } from './storage'
+import { loadState, saveState, saveReadingProgress, loadChapterBody, fetchHtml } from './storage'
 import {readingProgress,type ReadingProgress} from './readingProgress'
 import {parseEditedSource,sourceEditorText,newSourceTemplate,diagnoseSource} from './sourceEditor'
 import {makeHistory,addHistory,canOpenHistory,updateHistory,captureTextOffset,scrollToTextOffset,autoScrollDelta} from './readingExperience'
 import {createBackup,sourceExport} from './backup'
 import {readBackupFile,downloadLocalJson} from './backupFile'
+import {bodySize,hasBody} from './bodyStore'
 import { matchesKnownBook, refreshDirectory, switchBookSource, cacheTargets, clearOnlineCache } from './bookMaintenance'
 import {makeBookmark,searchCachedText,type TextMatch} from './libraryTools'
 import {normalizeReaderSettings,fontCss,type ReaderSettings} from './readerSettings'
@@ -60,7 +61,9 @@ let selectionGeneration = 0, searchGeneration = 0
 let activeHistoryId='',autoFrame=0,autoTimestamp=0,autoRemainder=0
 const autoScrolling=ref(false)
 let saveTimer: ReturnType<typeof setTimeout> | undefined, restoring = false
-let pendingSnapshot:string|undefined,writing=false,progressTimer:ReturnType<typeof setTimeout>|undefined
+type BodyRef={book:Book;chapter:Chapter;text:string;bytes:number}
+const loadedBodies=new Map<Chapter,Book>()
+let pendingSnapshot:{raw:string;bodies:BodyRef[]}|undefined,writing=false,progressTimer:ReturnType<typeof setTimeout>|undefined
 const pendingReadings=new Map<string,ReadingProgress>()
 let snapshotFailed=false
 const book = computed(() => state.value.books.find(b => b.id === state.value.activeBookId))
@@ -75,9 +78,35 @@ const bookmarkLabel=ref(''),textQuery=ref(''),textMatches=ref<TextMatch[]>([]),t
 let textGeneration=0
 watch(()=>book.value?.id,()=>{textGeneration++;textSearching.value=false;textMatches.value=[];textFindStatus.value='';textFor.value=''})
 const readerStyle=computed(()=>({fontSize:state.value.settings.fontSize+'px',lineHeight:state.value.settings.lineHeight,fontFamily:fontCss(state.value.settings.font),'--reader-width':state.value.settings.readerWidth+'px'}))
-const cachedCount=computed(()=>book.value?.chapters.filter(c=>c.text!==undefined).length??0)
+const cachedCount=computed(()=>book.value?.chapters.filter(hasBody).length??0)
 const progress = computed(() => book.value ? bookProgress(book.value) : 0)
 const enabledCount = computed(() => state.value.sources.filter(s => s.enabled && !s.problems.length).length)
+
+function captureBodyRefs():BodyRef[]{
+  return state.value.books.flatMap(b=>b.chapters.flatMap(c=>c.text===undefined||c.cached?[]:[{book:b,chapter:c,text:c.text,bytes:bodySize(c.text)}]))
+}
+function serializeForSave():string{
+  return JSON.stringify({...state.value,books:state.value.books.map(b=>({...b,chapters:b.chapters.map(c=>c.cached?{...c,text:undefined}:c)}))})
+}
+function evictBodies(){
+  if(loadingChapter.value||paging.value)return
+  const current=book.value
+  const visible=new Set(screen.value==='reader'?visibleChapters.value.map(x=>x.c.id):[])
+  if(screen.value==='reader'&&current)visible.add(current.position.chapterId)
+  for(const [c,b] of loadedBodies){
+    if(!state.value.books.includes(b)||!b.chapters.includes(c)||c.text===undefined){loadedBodies.delete(c);continue}
+    if(c.cached&&(b!==current||!visible.has(c.id))){delete c.text;loadedBodies.delete(c)}
+  }
+}
+function markBodyRefs(refs:BodyRef[]){
+  for(const item of refs){
+    const {book:b,chapter:c,text,bytes}=item
+    if(state.value.books.includes(b)&&b.chapters.includes(c)&&c.text===text){
+      c.cached=true;c.cachedBytes=bytes;loadedBodies.set(c,b)
+    }
+  }
+  evictBodies()
+}
 function persist() {
   if (!ready.value) return
   if(saveTimer)clearTimeout(saveTimer)
@@ -86,7 +115,7 @@ function persist() {
   // Snapshot captures all pending reading positions. The storage transaction
   // atomically clears older overlays, so the queue never applies stale data
   // to a replaced or deleted book.
-  try{pendingSnapshot=JSON.stringify(state.value);pendingReadings.clear()}
+  try{pendingSnapshot={raw:serializeForSave(),bodies:captureBodyRefs()};pendingReadings.clear()}
   catch(e){savingError.value='保存失败：'+String(e);return}
   if(!writing)void drainWrites()
 }
@@ -111,7 +140,7 @@ async function drainWrites(){
     while(pendingSnapshot!==undefined||(!progressTimer&&pendingReadings.size)){
       if(pendingSnapshot!==undefined){
         const snapshot=pendingSnapshot;pendingSnapshot=undefined
-        try{await saveState(snapshot);snapshotFailed=false;savingError.value=''}
+        try{await saveState(snapshot.raw);markBodyRefs(snapshot.bodies);snapshotFailed=false;savingError.value=''}
         catch(e){snapshotFailed=true;savingError.value='保存失败：'+String(e)}
       }else{
         const items=[...pendingReadings.values()];pendingReadings.clear()
@@ -156,12 +185,20 @@ async function ensureChapterText(b:Book,index:number):Promise<void>{
   const key=b.id+'::'+b.sourceId+'::'+c.id
   const existing=pendingChapterLoads.get(key);if(existing)return existing
   const p=(async()=>{
+    if(c.cached){
+      const body=await loadChapterBody(b,c)
+      if(!state.value.books.includes(b)||!b.chapters.includes(c)||!c.cached)throw new Error('书籍或正文缓存已变更，请重试')
+      if(body!==undefined){c.text=body;loadedBodies.set(c,b);return}
+      if(b.kind==='local')throw new Error('本地正文存储缺失，请从备份恢复')
+      delete c.cached;delete c.cachedBytes
+    }
+    if(b.kind==='local')throw new Error('本地正文缺失，请从备份恢复')
     const source=currentSource(b.sourceId)
     if(!source)throw new Error('书源不存在，已缓存章节仍可阅读')
     const content=await loadChapter(source,c,fetchHtml,b.chapters[index+1]?.url,b.chapters.flatMap(c=>c.url?[c.url]:[]))
     if(!state.value.books.includes(b)||!b.chapters.includes(c)||currentSource(b.sourceId)!==source)throw new Error('书籍或书源已变更，请重试')
     if(!content)throw new Error('未获取到正文')
-    c.text=content
+    c.text=content;loadedBodies.set(c,b)
     try{ensureSnapshotCapacity(state.value);scheduleFullSave()}catch(e){delete c.text;throw e}
   })()
   pendingChapterLoads.set(key,p)
@@ -189,13 +226,13 @@ async function loadAdjacent(direction:1|-1,retry=false):Promise<boolean>{
     const after=readMetrics().find(m=>m.index===active)
     if(before&&after)target.scrollTop=scroll+after.top-before.top
     await afterFrame()
-    if(generation===selectionGeneration)restoring=false
+    if(generation===selectionGeneration){restoring=false;evictBodies()}
     return true
   }catch(e){
     if(generation===selectionGeneration)pagingError.value=(direction===1?'下一章':'上一章')+'未加载：'+String(e instanceof Error?e.message:e)
     return false
   }finally{
-    if(generation===selectionGeneration){paging.value=false;restoring=false}
+    if(generation===selectionGeneration){paging.value=false;restoring=false;evictBodies()}
   }
 }
 async function fillShortReader(generation:number){
@@ -278,7 +315,7 @@ async function chooseBook(b: Book, id?: string, keep = true,recordSession=true) 
     loadingChapter.value=false
     if(recordSession)startHistory(b)
     await restoreScroll(b.position,generation)
-    if(generation===selectionGeneration)void fillShortReader(generation)
+    if(generation===selectionGeneration){evictBodies();void fillShortReader(generation)}
   } catch (e) {
     if (generation === selectionGeneration) chapterError.value = String(e instanceof Error ? e.message : e)
   } finally {
@@ -288,7 +325,7 @@ async function chooseBook(b: Book, id?: string, keep = true,recordSession=true) 
 function showShelf() {
   finishHistory();stopAutoScroll();selectionGeneration++
   screen.value = 'shelf'; loadingChapter.value = false; chapterError.value = '';paging.value=false;pagingError.value='';renderIndices.value=[]
-  flushReading()
+  evictBodies();flushReading()
 }
 async function openWorkspace(nextTab: Tab) {
   const b = book.value
@@ -440,14 +477,27 @@ function openBackup(){
   if(editorBusy()||loadingChapter.value||paging.value)return
   stopAutoScroll();backupStatus.value='';backupPreview.value=undefined;showBackup.value=true
 }
-function exportFullBackup(){
+async function exportFullBackup(){
   if(backupBusy.value)return
+  backupBusy.value=true
   try{
     const current=book.value
-    const snapshot={...state.value,history:current&&activeHistoryId?updateHistory(state.value.history,activeHistoryId,current):state.value.history}
+    const books:Book[]=[]
+    for(const b of state.value.books){
+      const chapters:Chapter[]=[]
+      for(const c of b.chapters){
+        const {cached,cachedBytes,...meta}=c
+        const text=c.text??(cached?await loadChapterBody(b,c):undefined)
+        if(cached&&text===undefined)throw new Error('备份中发现正文缓存缺失，未生成不完整备份')
+        chapters.push({...meta,text})
+      }
+      books.push({...b,chapters})
+    }
+    const snapshot={...state.value,books,history:current&&activeHistoryId?updateHistory(state.value.history,activeHistoryId,current):state.value.history}
     downloadLocalJson('ZRead-backup-'+new Date().toISOString().slice(0,10)+'.json',createBackup(snapshot))
     backupStatus.value='已发起本地备份文件下载，请检查保存位置。'
   }catch(e){backupStatus.value=String(e instanceof Error?e.message:e)}
+  finally{backupBusy.value=false}
 }
 function exportSources(){
   if(backupBusy.value)return
@@ -476,7 +526,7 @@ async function restoreBackup(){
     await saveState(JSON.stringify(candidate))
     selectionGeneration++;searchGeneration++;maintenanceGeneration++;textGeneration++
     pendingReadings.clear();activeHistoryId='';switchCandidates.value=[];switchFor.value='';diagnosticResults.value=[];diagnosticSourceId.value=''
-    state.value=candidate;screen.value='shelf';tab.value='library';renderIndices.value=[];results.value=[];textMatches.value=[];chapterError.value='';pagingError.value=''
+    state.value=candidate;screen.value='shelf';tab.value='library';markBodyRefs(captureBodyRefs());renderIndices.value=[];results.value=[];textMatches.value=[];chapterError.value='';pagingError.value=''
     backupPreview.value=undefined;backupStatus.value='恢复成功，原书源 JS 授权已清除，须重新确认。';status.value='已恢复备份'
   }catch(e){backupStatus.value=String(e instanceof Error?e.message:e)}
   finally{backupBusy.value=false}
@@ -681,7 +731,7 @@ async function findText(){
   const g=++textGeneration;textSearching.value=true;textMatches.value=[];textFor.value=b.id;textFindStatus.value='正在搜索正文…'
   const active=()=>g===textGeneration&&book.value===b
   try{
-    const result=await searchCachedText(b,q,active)
+    const result=await searchCachedText(b,q,active,c=>loadChapterBody(b,c))
     if(active()){textMatches.value=result.matches;textFindStatus.value=(result.limited?'显示前 ':'找到 ')+result.matches.length+' 处匹配 · 已检索 '+result.cached+'/'+b.chapters.length+' 章'}
   }catch(e){if(active())textFindStatus.value=String(e)}
   finally{if(active())textSearching.value=false}
@@ -690,6 +740,9 @@ function cancelText(){textGeneration++;textSearching.value=false;textFindStatus.
 async function openTextMatch(match:TextMatch){
   const b=book.value;if(!b||b.id!==textFor.value)return
   const c=b.chapters.find(c=>c.id===match.chapterId)
+  if(c?.cached&&c.text===undefined){
+    try{const body=await loadChapterBody(b,c);if(body===undefined){textFindStatus.value='缓存已变化，请重新搜索';return};c.text=body;loadedBodies.set(c,b)}catch(e){textFindStatus.value=String(e);return}
+  }
   if(c?.text===undefined||c.text.slice(match.offset,match.offset+match.length)!==match.matched){textFindStatus.value='缓存已变化，请重新搜索';return}
   await chooseBook(b,c.id,false)
   if(book.value!==b||chapter.value?.id!==c.id||chapterError.value)return
@@ -824,7 +877,7 @@ onUnmounted(() => {
             </div>
           </section>
           <div v-if="book" class="section-title">章节（{{book.chapters.length}}）</div>
-          <button v-for="c in book?.chapters" :key="c.id" class="chapter-row" :class="{selected:c.id===chapter?.id}" @click="chooseBook(book!,c.id,false)">{{c.title}} <small v-if="c.text!==undefined">✓</small></button>
+          <button v-for="c in book?.chapters" :key="c.id" class="chapter-row" :class="{selected:c.id===chapter?.id}" @click="chooseBook(book!,c.id,false)">{{c.title}} <small v-if="hasBody(c)">✓</small></button>
         </template>
         <template v-if="tab==='sources'">
           <div class="section-title">书源 {{enabledCount}}/{{state.sources.length}} <div class="source-tools"><button :disabled="editorBusy()" @click="openSourceEditor()">新建</button><button :disabled="editorBusy()" @click="sourceInput?.click()">＋ JSON</button></div></div>
@@ -956,7 +1009,7 @@ onUnmounted(() => {
       </section>
     </div>
     <div v-if="showAbout"  class="about-overlay" @click.self="showAbout=false">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.2 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.3 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>

@@ -1,4 +1,4 @@
-export interface Chapter { id: string; title: string; text?: string; url?: string }
+export interface Chapter { id: string; title: string; text?: string; url?: string; cached?:boolean; cachedBytes?:number }
 export interface Bookmark {id:string;label:string;position:Book['position'];createdAt:number}
 export interface Book {
   id: string; title: string; author: string; kind: 'local' | 'online'; format?:'txt'|'epub';

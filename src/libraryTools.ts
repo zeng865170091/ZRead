@@ -1,4 +1,4 @@
-import {bookProgress,recentBooks,type Book,type Bookmark} from './models'
+import {bookProgress,recentBooks,type Book,type Bookmark,type Chapter} from './models'
 export type ShelfSort='recent'|'title'|'author'|'progress'
 export const shelfGroups=(books:Book[])=>[...new Set(books.map(b=>b.group?.trim()||'').filter(Boolean))].sort((a,b)=>a.localeCompare(b,'zh-CN'))
 export function filteredBooks(books:Book[],activeId:string,term:string,group:string|null,sort:ShelfSort):Book[]{
@@ -17,13 +17,17 @@ export function makeBookmark(book:Book,label:string,now=Date.now(),id:string=cry
 }
 export interface TextMatch {chapterId:string;chapterTitle:string;offset:number;length:number;matched:string;snippet:string}
 export const MAX_TEXT_MATCHES=200
-export async function searchCachedText(book:Book,term:string,active:()=>boolean=()=>true):Promise<{matches:TextMatch[];limited:boolean;cached:number}>{
+export async function searchCachedText(book:Book,term:string,active:()=>boolean=()=>true,readBody?:(chapter:Chapter)=>Promise<string|undefined>):Promise<{matches:TextMatch[];limited:boolean;cached:number}>{
  const q=term.trim().slice(0,100),matches:TextMatch[]=[]
  let cached=0,limited=false
  if(!q)return {matches,limited,cached}
  for(let i=0;i<book.chapters.length;i++){
   if(!active())return {matches:[],limited:false,cached:0}
-  const chapter=book.chapters[i]!,text=chapter.text
+  const chapter=book.chapters[i]!
+  if(limited){if(chapter.cached||chapter.text!==undefined)cached++;continue}
+  const text=chapter.text??(chapter.cached&&readBody?await readBody(chapter):undefined)
+  if(!active())return {matches:[],limited:false,cached:0}
+  if(chapter.cached&&text===undefined&&readBody)throw new Error('独立正文缓存缺失，请清理或恢复后重试')
   if(text!==undefined){
    cached++
    let start=0

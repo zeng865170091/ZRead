@@ -1,4 +1,5 @@
 import type {Book, Chapter, SearchResult} from './models'
+import {hasBody} from './bodyStore'
 
 const normalized=(s:string)=>s.normalize('NFKC').toLowerCase().replace(/\s+/g,' ').trim()
 export function matchesKnownBook(a:Pick<Book,'title'|'author'>,b:Pick<SearchResult,'title'|'author'>):boolean{
@@ -16,7 +17,7 @@ export function refreshDirectory(old:Book,next:Book):{chapters:Chapter[];added:n
     if(a.id!==b.id||a.url!==b.url||normalized(a.title)!==normalized(b.title))throw new Error('新目录存在改名、换地址或重排，原目录保留')
   }
   const added=next.chapters.length-old.chapters.length
-  return {chapters:[...old.chapters,...next.chapters.slice(old.chapters.length).map(c=>({...c,text:undefined}))],added}
+  return {chapters:[...old.chapters,...next.chapters.slice(old.chapters.length).map(c=>({...c,text:undefined,cached:undefined,cachedBytes:undefined}))],added}
 }
 export function switchBookSource(old:Book,next:Book):Book{
   if(old.kind!=='online'||next.kind!=='online'||old.sourceId===next.sourceId||!matchesKnownBook(old,next))
@@ -36,17 +37,17 @@ export function switchBookSource(old:Book,next:Book):Book{
   })
   // The new edition may have different paragraph lengths. Start from the
   // matched chapter beginning, and do not copy the old source's cached text.
-  return {...next,id:old.id,lastReadAt:old.lastReadAt,group:old.group,bookmarks,chapters:next.chapters.map(c=>({...c,text:undefined})),
+  return {...next,id:old.id,lastReadAt:old.lastReadAt,group:old.group,bookmarks,chapters:next.chapters.map(c=>({...c,text:undefined,cached:undefined,cachedBytes:undefined})),
     position:{chapterId:matches[0]!.id,ratio:0,anchor:'section'}}
 }
 export function cacheTargets(book:Book,limit:number):number[]{
   if(book.kind!=='online'||!Number.isInteger(limit)||limit<1)return []
   const current=Math.max(0,book.chapters.findIndex(c=>c.id===book.position.chapterId))
-  return book.chapters.flatMap((c,i)=>i>=current&&c.text===undefined?[i]:[]).slice(0,Math.min(limit,100))
+  return book.chapters.flatMap((c,i)=>i>=current&&!hasBody(c)?[i]:[]).slice(0,Math.min(limit,100))
 }
 export function clearOnlineCache(book:Book,keep:Set<string>):number{
   if(book.kind!=='online')return 0
   let cleared=0
-  for(const c of book.chapters)if(c.text!==undefined&&!keep.has(c.id)){delete c.text;cleared++}
+  for(const c of book.chapters)if(hasBody(c)&&!keep.has(c.id)){delete c.text;delete c.cached;delete c.cachedBytes;cleared++}
   return cleared
 }

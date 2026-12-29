@@ -3,13 +3,14 @@ use tauri::Manager;
 use rusqlite::{params, Connection, OptionalExtension};
 use url::Url;
 
-const MAX_STATE: usize = 128 * 1024 * 1024;
+const MAX_STATE: usize = 192 * 1024 * 1024;
 const MAX_HTML: usize = 2 * 1024 * 1024;
 const MAX_REQUEST_BODY: usize = 64 * 1024;
 const MAX_READING_ROWS: i64 = 10000;
 fn initialize_database(conn: &Connection) -> Result<(),String> {
     conn.execute_batch("
         CREATE TABLE IF NOT EXISTS app_state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS chapter_body (cache_key TEXT PRIMARY KEY, body TEXT NOT NULL, encoded_bytes INTEGER NOT NULL CHECK(encoded_bytes>=0));
         CREATE TABLE IF NOT EXISTS app_reading (book_id TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS app_reading_active (id INTEGER PRIMARY KEY CHECK(id=1), book_id TEXT NOT NULL);
         CREATE TRIGGER IF NOT EXISTS app_state_overlay_update AFTER UPDATE ON app_state BEGIN
@@ -61,8 +62,7 @@ fn save_reading(conn:&mut Connection,value:serde_json::Value)->Result<(),String>
     tx.execute("INSERT INTO app_reading_active(id,book_id) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET book_id=excluded.book_id",params![book_id]).map_err(|e|e.to_string())?;
     tx.commit().map_err(|e|e.to_string())
 }
-fn load_merged_state(conn:&mut Connection)->Result<Option<String>,String>{
-    let tx=conn.transaction().map_err(|e|e.to_string())?;
+fn load_merged_state_inner(tx:&Connection)->Result<Option<String>,String>{
     let raw:Option<String>=tx.query_row("SELECT value FROM app_state WHERE id=1",[],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
     let Some(raw)=raw else{return Ok(None)};
     let active:Option<String>=tx.query_row("SELECT book_id FROM app_reading_active WHERE id=1",[],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
@@ -97,8 +97,14 @@ fn load_merged_state(conn:&mut Connection)->Result<Option<String>,String>{
     let merged=state.to_string();
     Ok(Some(merged))
 }
+fn load_merged_state(conn:&mut Connection)->Result<Option<String>,String>{
+    let tx=conn.transaction().map_err(|e|e.to_string())?;
+    let data=load_merged_state_inner(&tx)?;
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(data)
+}
 fn write_snapshot(conn:&Connection,value:&str)->Result<(),String>{
-    if value.len()>MAX_STATE{return Err("本地数据库快照超过 128 MiB，请清理缓存或书籍".into());}
+    if value.len()>MAX_STATE{return Err("本地数据库快照超过 192 MiB，请清理缓存或书籍".into());}
     let parsed:serde_json::Value=serde_json::from_str(value).map_err(|e|e.to_string())?;
     if parsed["version"]!=1||!parsed["books"].is_array()||!parsed["sources"].is_array(){return Err("数据结构不正确".into());}
     // The SQLite trigger clears old overlays in the same transaction as the
@@ -106,17 +112,96 @@ fn write_snapshot(conn:&Connection,value:&str)->Result<(),String>{
     conn.execute("INSERT INTO app_state(id,value) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET value=excluded.value",params![value]).map_err(|e|e.to_string())?;
     Ok(())
 }
+fn body_key(book_id:&str,source_id:&str,chapter_id:&str)->Result<String,String>{
+    if book_id.is_empty()||book_id.len()>128||source_id.len()>12000||chapter_id.is_empty()||chapter_id.len()>16384{
+        return Err("正文缓存标识无效".into());
+    }
+    serde_json::to_string(&[book_id,source_id,chapter_id]).map_err(|e|e.to_string())
+}
+fn write_split_snapshot_inner(tx:&Connection,value:&str)->Result<(),String>{
+    // Keep legacy data, body writes/removals, metadata replacement and progress
+    // overlay clearing atomic. A rejected snapshot mutates no durable row.
+    if value.len()>MAX_STATE{return Err("本地数据超过 192 MiB".into())}
+    let mut state:serde_json::Value=serde_json::from_str(value).map_err(|e|e.to_string())?;
+    if state["version"]!=1||!state["books"].is_array()||!state["sources"].is_array(){return Err("数据结构不正确".into())}
+    let mut existing=std::collections::HashMap::<String,i64>::new();
+    {
+        let mut stmt=tx.prepare("SELECT cache_key,encoded_bytes FROM chapter_body").map_err(|e|e.to_string())?;
+        let data=stmt.query_map([],|row|Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?))).map_err(|e|e.to_string())?;
+        for row in data{let (key,bytes)=row.map_err(|e|e.to_string())?;existing.insert(key,bytes);}
+    }
+    let mut keep=std::collections::HashSet::new();
+    let mut body_bytes:usize=0;
+    for book in state["books"].as_array_mut().unwrap(){
+        let id=book["id"].as_str().ok_or("书籍标识缺失")?.to_owned();
+        let source=book["sourceId"].as_str().unwrap_or("").to_owned();
+        let local=book["kind"].as_str()==Some("local");
+        let chapters=book["chapters"].as_array_mut().ok_or("章节列表缺失")?;
+        for chapter in chapters{
+            let chapter_id=chapter["id"].as_str().ok_or("章节标识缺失")?;
+            let key=body_key(&id,&source,chapter_id)?;
+            let obj=chapter.as_object_mut().ok_or("章节格式错误")?;
+            let text=obj.remove("text");
+            let cached=obj.get("cached").and_then(|v|v.as_bool()).unwrap_or(false);
+            if text.is_none()&&!cached{
+                if local{return Err("本地正文缺失，已中止保存".into())}
+                obj.remove("cached");obj.remove("cachedBytes");continue;
+            }
+            if !keep.insert(key.clone()){return Err("章节缓存身份重复".into())}
+            let old=existing.remove(&key);
+            let bytes=if let Some(text)=text{
+                let body=text.as_str().ok_or("正文格式错误")?;
+                let size=serde_json::to_string(body).map_err(|e|e.to_string())?.len();
+                if size>8*1024*1024{return Err("单章正文容量超限".into())}
+                tx.execute("INSERT INTO chapter_body(cache_key,body,encoded_bytes) VALUES(?1,?2,?3) ON CONFLICT(cache_key) DO UPDATE SET body=excluded.body,encoded_bytes=excluded.encoded_bytes WHERE chapter_body.body!=excluded.body",params![key,body,size as i64]).map_err(|e|e.to_string())?;
+                size
+            }else{
+                let old=old.ok_or("独立正文缓存缺失，原数据保留")?;
+                if old<0||old>8*1024*1024||obj.get("cachedBytes").and_then(|x|x.as_u64())!=Some(old as u64){return Err("正文缓存大小不一致，原数据保留".into())}
+                old as usize
+            };
+            body_bytes=body_bytes.checked_add(bytes).ok_or("正文总容量异常")?;
+            if body_bytes>MAX_STATE{return Err("本地正文超过 192 MiB".into())}
+            obj.insert("cached".into(),serde_json::Value::Bool(true));
+            obj.insert("cachedBytes".into(),serde_json::json!(bytes));
+        }
+    }
+    let metadata=state.to_string();
+    if body_bytes.saturating_add(metadata.len())>MAX_STATE{return Err("本地数据超过 192 MiB，请清理缓存".into())}
+    for key in existing.keys(){tx.execute("DELETE FROM chapter_body WHERE cache_key=?1",params![key]).map_err(|e|e.to_string())?;}
+    write_snapshot(tx,&metadata)?;
+    Ok(())
+}
+fn write_split_snapshot(conn:&mut Connection,value:&str)->Result<(),String>{
+    let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+    write_split_snapshot_inner(&tx,value)?;
+    tx.commit().map_err(|e|e.to_string())
+}
+fn migrate_and_load(conn:&mut Connection)->Result<Option<String>,String>{
+    let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+    let Some(raw)=load_merged_state_inner(&tx)? else{return Ok(None)};
+    let value:serde_json::Value=serde_json::from_str(&raw).map_err(|e|e.to_string())?;
+    let legacy=value["books"].as_array().is_some_and(|books|books.iter().any(|b|b["chapters"].as_array().is_some_and(|chapters|chapters.iter().any(|c|c.get("text").is_some()))));
+    let result=if legacy{write_split_snapshot_inner(&tx,&raw)?;load_merged_state_inner(&tx)?}else{Some(raw)};
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(result)
+}
 #[tauri::command]
 fn load_state(app:tauri::AppHandle)->Result<Option<String>,String>{
-    load_merged_state(&mut database(&app)?)
+    migrate_and_load(&mut database(&app)?)
 }
 #[tauri::command]
 fn save_state(app:tauri::AppHandle,value:String)->Result<(),String>{
-    write_snapshot(&database(&app)?,&value)
+    write_split_snapshot(&mut database(&app)?,&value)
 }
 #[tauri::command]
 fn save_reading_progress(app:tauri::AppHandle,value:serde_json::Value)->Result<(),String>{
     save_reading(&mut database(&app)?,value)
+}
+#[tauri::command]
+fn load_chapter_body(app:tauri::AppHandle,book_id:String,source_id:String,chapter_id:String)->Result<Option<String>,String>{
+    let key=body_key(&book_id,&source_id,&chapter_id)?;
+    database(&app)?.query_row("SELECT body FROM chapter_body WHERE cache_key=?1",params![key],|row|row.get(0)).optional().map_err(|e|e.to_string())
 }
 fn public_v4(ip: Ipv4Addr) -> bool {
     let [a,b,c,_] = ip.octets();
@@ -263,7 +348,7 @@ async fn fetch_html(origin: String, url: String, request:Option<serde_json::Valu
     Ok(text.into_owned())
 }
 pub fn run() {
-    tauri::Builder::default().invoke_handler(tauri::generate_handler![load_state,save_state,save_reading_progress,fetch_html])
+    tauri::Builder::default().invoke_handler(tauri::generate_handler![load_state,save_state,save_reading_progress,load_chapter_body,fetch_html])
         .run(tauri::generate_context!()).expect("ZRead 启动失败");
 }
 
@@ -299,6 +384,40 @@ mod tests {
         save_reading(&mut conn,json!({"bookId":"a","position":{"chapterId":"removed","ratio":0.1}})).unwrap();
         let restored:serde_json::Value=serde_json::from_str(&load_merged_state(&mut conn).unwrap().unwrap()).unwrap();
         assert_eq!(restored["books"][0]["position"]["chapterId"],"one");
+    }
+    #[test] fn separate_body_migration_atomicity_and_source_identity(){
+        use serde_json::json;
+        let mut conn=Connection::open_in_memory().unwrap();
+        initialize_database(&conn).unwrap();
+        let old=json!({"version":1,"books":[{"id":"local","kind":"local","chapters":[{"id":"one","text":"测试正文"}],"position":{"chapterId":"one","ratio":0}},{"id":"web","kind":"online","sourceId":"https://a.example","chapters":[{"id":"chapter","text":"old cache"}],"position":{"chapterId":"chapter","ratio":0}}],"sources":[],"activeBookId":"local"});
+        write_snapshot(&conn,&old.to_string()).unwrap();
+        save_reading(&mut conn,json!({"bookId":"local","position":{"chapterId":"one","ratio":0.4}})).unwrap();
+        let lean:serde_json::Value=serde_json::from_str(&migrate_and_load(&mut conn).unwrap().unwrap()).unwrap();
+        assert_eq!(lean["books"][0]["position"]["ratio"],0.4);
+        assert!(lean["books"][0]["chapters"][0].get("text").is_none());
+        assert_eq!(lean["books"][0]["chapters"][0]["cached"],true);
+        let k=body_key("local","","one").unwrap();
+        let read=|conn:&Connection,key:&str|->String{conn.query_row("SELECT body FROM chapter_body WHERE cache_key=?1",params![key],|r|r.get(0)).unwrap()};
+        assert_eq!(read(&conn,&k),"测试正文");
+        let mut changed=lean.clone();
+        changed["books"][1]["sourceId"]=json!("https://b.example");
+        assert!(write_split_snapshot(&mut conn,&changed.to_string()).is_err());
+        assert_eq!(read(&conn,&body_key("web","https://a.example","chapter").unwrap()),"old cache");
+        changed["books"][1]["chapters"][0]["text"]=json!("new cache");
+        changed["books"][0]["chapters"][0]["text"]=json!("new local");
+        conn.execute_batch("CREATE TRIGGER forced_failure BEFORE UPDATE ON app_state BEGIN SELECT RAISE(ABORT,'forced'); END;").unwrap();
+        assert!(write_split_snapshot(&mut conn,&changed.to_string()).is_err());
+        assert_eq!(read(&conn,&k),"测试正文");
+        assert_eq!(read(&conn,&body_key("web","https://a.example","chapter").unwrap()),"old cache");
+        conn.execute_batch("DROP TRIGGER forced_failure").unwrap();
+        write_split_snapshot(&mut conn,&changed.to_string()).unwrap();
+        assert_eq!(read(&conn,&k),"new local");
+        assert_eq!(read(&conn,&body_key("web","https://b.example","chapter").unwrap()),"new cache");
+        let count:i64=conn.query_row("SELECT count(*) FROM chapter_body",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,2);
+        let metadata=migrate_and_load(&mut conn).unwrap().unwrap();
+        write_split_snapshot(&mut conn,&metadata).unwrap();
+        assert_eq!(read(&conn,&k),"new local");
     }
     #[test] fn denies_local_private_reserved_ipv4() {
         for address in ["127.0.0.1","10.1.1.1","192.168.0.1","169.254.169.254","100.64.0.1","0.0.0.0","192.0.2.1","224.0.0.1"] {
