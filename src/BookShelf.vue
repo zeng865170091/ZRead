@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { bookProgress, recentBooks, type Book } from './models'
-const props = defineProps<{ books: Book[]; activeBookId: string; busy: boolean; sourceCount: number }>()
+import { bookProgress, recentBooks, type Book,type ReadingHistoryEntry } from './models'
+const props = defineProps<{ books: Book[]; activeBookId: string; busy: boolean; sourceCount: number;history:ReadingHistoryEntry[] }>()
+import {canOpenHistory} from './readingExperience'
 import {filteredBooks,shelfGroups,type ShelfSort} from './libraryTools'
-const emit = defineEmits<{ open: [book: Book]; remove: [book: Book]; import: []; sources: []; search: []; group: [book:Book,value:string] }>()
-const filter = ref('')
+const emit = defineEmits<{ open: [book: Book]; remove: [book: Book]; import: []; sources: []; search: []; group: [book:Book,value:string]; historyOpen:[entry:ReadingHistoryEntry];historyClear:[] }>()
+const filter = ref(''),showHistory=ref(false)
+const historyPage=ref(1)
+const visibleHistory=computed(()=>props.history.slice((historyPage.value-1)*20,historyPage.value*20))
+const historyBook=(entry:ReadingHistoryEntry)=>props.books.find(b=>b.id===entry.bookId)
 const ordered = computed(() => recentBooks(props.books, props.activeBookId))
 const recent = computed(() => ordered.value.find(b => b.lastReadAt || b.id === props.activeBookId))
 const group=ref<string|null>(null),sort=ref<ShelfSort>('recent')
@@ -23,8 +27,18 @@ const lastRead = (b: Book) => b.lastReadAt ? new Date(b.lastReadAt).toLocaleStri
         <button class="primary" :disabled="busy" @click="emit('import')">＋ 导入 TXT/EPUB</button>
         <button @click="emit('sources')">书源管理</button>
         <button @click="emit('search')">在线搜索</button>
+        <button @click="showHistory=!showHistory">阅读历史</button>
       </div>
     </div>
+    <section v-if="showHistory" class="history-panel" aria-label="阅读历史">
+      <div class="section-title">阅读历史（{{history.length}}） <button :disabled="!history.length" @click="emit('historyClear');historyPage=1">清除历史</button></div>
+      <p v-if="!history.length" class="muted">暂无本地阅读记录。</p>
+      <div v-for="entry in visibleHistory" :key="entry.id" class="history-row">
+        <div><strong>{{entry.title}}</strong><small>{{entry.chapterTitle}} · {{new Date(entry.openedAt).toLocaleString('zh-CN')}}</small></div>
+        <button :disabled="!canOpenHistory(entry,historyBook(entry))" @click="emit('historyOpen',entry)">{{canOpenHistory(entry,historyBook(entry))?'跳转':'旧位置失效'}}</button>
+      </div>
+      <div v-if="history.length>20" class="source-tools"><button :disabled="historyPage<=1" @click="historyPage--">上一页</button><button :disabled="historyPage*20>=history.length" @click="historyPage++">下一页</button></div>
+    </section>
     <div v-if="recent" class="recent-book">
       <div><small>继续阅读</small><h2>{{recent.title}}</h2><p class="muted">{{chapterTitle(recent)}} · {{bookProgress(recent)}}%</p></div>
       <button class="primary" @click="emit('open',recent)">继续阅读 ›</button>

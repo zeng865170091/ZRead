@@ -12,7 +12,7 @@ export function mergeReadingOverlay(state:State,overlay:ReadingOverlay|undefined
   const items=new Map(overlay.items.filter(x=>x&&typeof x.bookId==='string').map(x=>[x.bookId,x]))
   for(const b of state.books){
     const r=items.get(b.id),p=r?.position
-    if(!p||!b.chapters.some(c=>c.id===p.chapterId)||!Number.isFinite(p.ratio)||p.ratio<0||p.ratio>1||(p.anchor!==undefined&&p.anchor!=='section'))continue
+    if(!p||!b.chapters.some(c=>c.id===p.chapterId)||!Number.isFinite(p.ratio)||p.ratio<0||p.ratio>1||(p.anchor!==undefined&&p.anchor!=='section'&&p.anchor!=='text')||(p.anchor==='text'&&(!Number.isInteger(p.offset)||p.offset!<0||p.offset!>2097152)))continue
     b.position={...p}
     if(Number.isFinite(r.lastReadAt)&&r.lastReadAt!>=0)b.lastReadAt=r.lastReadAt
   }

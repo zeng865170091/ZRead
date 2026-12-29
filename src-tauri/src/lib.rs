@@ -34,10 +34,16 @@ fn validate_reading(value:&serde_json::Value)->Result<&str,String>{
     if obj.keys().any(|k| !matches!(k.as_str(),"bookId"|"position"|"lastReadAt")){return Err("进度包含未知字段".into());}
     let book_id=value["bookId"].as_str().filter(|x|!x.is_empty()&&x.len()<=128).ok_or("书籍标识无效")?;
     let pos=value["position"].as_object().ok_or("阅读位置无效")?;
-    if pos.keys().any(|k|!matches!(k.as_str(),"chapterId"|"ratio"|"anchor")){return Err("阅读位置包含未知字段".into());}
+    if pos.keys().any(|k|!matches!(k.as_str(),"chapterId"|"ratio"|"anchor"|"offset")){return Err("阅读位置包含未知字段".into());}
     if value["position"]["chapterId"].as_str().filter(|x|!x.is_empty()&&x.len()<=16384).is_none(){return Err("章节标识无效".into());}
     if !value["position"]["ratio"].as_f64().is_some_and(|x|x.is_finite()&&(0.0..=1.0).contains(&x)){return Err("阅读比例无效".into());}
-    if let Some(anchor)=pos.get("anchor"){if anchor.as_str()!=Some("section"){return Err("阅读锚点无效".into());}}
+    if let Some(anchor)=pos.get("anchor"){
+        match anchor.as_str(){
+            Some("section")=>{},
+            Some("text")=>{if !value["position"]["offset"].as_u64().is_some_and(|x|x<=2_097_152){return Err("文字锚点偏移无效".into());}},
+            _=>return Err("阅读锚点无效".into())
+        }
+    }
     if let Some(last)=obj.get("lastReadAt"){if !last.as_u64().is_some_and(|x|x<=9_007_199_254_740_991){return Err("阅读时间无效".into());}}
     Ok(book_id)
 }
@@ -286,6 +292,10 @@ mod tests {
         assert_eq!(count,0);
         assert_eq!(serde_json::from_str::<serde_json::Value>(&load_merged_state(&mut conn).unwrap().unwrap()).unwrap(),old);
         assert!(save_reading(&mut conn,json!({"bookId":"a","position":{"chapterId":"one","ratio":3}})).is_err());
+        assert!(save_reading(&mut conn,json!({"bookId":"a","position":{"chapterId":"one","ratio":0.5,"anchor":"text","offset":-1}})).is_err());
+        save_reading(&mut conn,json!({"bookId":"a","position":{"chapterId":"two","ratio":0.5,"anchor":"text","offset":2}})).unwrap();
+        let anchored:serde_json::Value=serde_json::from_str(&load_merged_state(&mut conn).unwrap().unwrap()).unwrap();
+        assert_eq!(anchored["books"][0]["position"]["offset"],2);
         save_reading(&mut conn,json!({"bookId":"a","position":{"chapterId":"removed","ratio":0.1}})).unwrap();
         let restored:serde_json::Value=serde_json::from_str(&load_merged_state(&mut conn).unwrap().unwrap()).unwrap();
         assert_eq!(restored["books"][0]["position"]["chapterId"],"one");

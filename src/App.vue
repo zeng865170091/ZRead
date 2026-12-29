@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { initialState, bookProgress, type Book, type SearchResult, type Source, type Layout, type Bookmark } from './models'
+import { initialState, bookProgress, type Book, type SearchResult, type Source, type Layout, type Bookmark, type ReadingHistoryEntry } from './models'
 import BookShelf from './BookShelf.vue'
 import gplLicense from '../LICENSE?raw'
 import thirdParty from '../THIRD_PARTY_NOTICES.md?raw'
@@ -16,6 +16,7 @@ import {ALL_GROUPS,groupOptions,filterSources,scopedSearchSources,groupSearchRes
 import { loadState, saveState, saveReadingProgress, fetchHtml } from './storage'
 import {readingProgress,type ReadingProgress} from './readingProgress'
 import {parseEditedSource,sourceEditorText,newSourceTemplate,diagnoseSource} from './sourceEditor'
+import {makeHistory,addHistory,canOpenHistory,updateHistory,captureTextOffset,scrollToTextOffset,autoScrollDelta} from './readingExperience'
 import { matchesKnownBook, refreshDirectory, switchBookSource, cacheTargets, clearOnlineCache } from './bookMaintenance'
 import {makeBookmark,searchCachedText,type TextMatch} from './libraryTools'
 import {normalizeReaderSettings,fontCss,type ReaderSettings} from './readerSettings'
@@ -53,6 +54,8 @@ const busy = ref(false), loadingChapter = ref(false), chapterError = ref('')
 const renderIndices=ref<number[]>([]),paging=ref(false),pagingError=ref(''),pagingDirection=ref<1|-1>(1)
 const pendingChapterLoads=new Map<string,Promise<void>>()
 let selectionGeneration = 0, searchGeneration = 0
+let activeHistoryId='',autoFrame=0,autoTimestamp=0,autoRemainder=0
+const autoScrolling=ref(false)
 let saveTimer: ReturnType<typeof setTimeout> | undefined, restoring = false
 let pendingSnapshot:string|undefined,writing=false,progressTimer:ReturnType<typeof setTimeout>|undefined
 const pendingReadings=new Map<string,ReadingProgress>()
@@ -137,8 +140,9 @@ async function restoreScroll(position:Book['position'],generation=selectionGener
   if(target&&metric){
     // Legacy saved positions used the scrollable height of a single chapter.
     // New positions are relative to a section rather than the whole loaded window.
-    const span=position.anchor==='section'?metric.height:Math.max(0,metric.height-target.clientHeight)
-    target.scrollTop=Math.max(0,metric.top-8+span*Math.max(0,Math.min(1,position.ratio)))
+    const span=position.anchor==='section'||position.anchor==='text'?metric.height:Math.max(0,metric.height-target.clientHeight)
+    if(position.anchor!=='text'||position.offset===undefined||!scrollToTextOffset(target,chapterIndex.value,position.offset))
+      target.scrollTop=Math.max(0,metric.top-8+span*Math.max(0,Math.min(1,position.ratio)))
   }
   await afterFrame()
   if(generation===selectionGeneration)restoring=false
@@ -201,7 +205,47 @@ async function fillShortReader(generation:number){
     if(!await loadAdjacent(1))break
   }
 }
-async function chooseBook(b: Book, id?: string, keep = true) {
+function finishHistory(){
+  const b=book.value
+  if(!activeHistoryId||!b)return
+  state.value.history=updateHistory(state.value.history,activeHistoryId,b);activeHistoryId='';scheduleFullSave()
+}
+function startHistory(b:Book){
+  if(activeHistoryId)return
+  const record=makeHistory(b);state.value.history=addHistory(state.value.history,record);activeHistoryId=record.id;scheduleFullSave()
+}
+function stopAutoScroll(reason?:string){
+  if(!autoScrolling.value)return
+  autoScrolling.value=false;if(autoFrame)cancelAnimationFrame(autoFrame);autoFrame=0
+  if(reason)status.value=reason
+}
+function tickAutoScroll(now:number){
+  if(!autoScrolling.value)return
+  const target=reader.value,b=book.value
+  if(document.hidden||screen.value!=='reader'||!target||!b||chapterError.value||pagingError.value){stopAutoScroll('自动滚屏已暂停');return}
+  const elapsed=autoTimestamp?now-autoTimestamp:0;autoTimestamp=now
+  if(!restoring&&!loadingChapter.value){
+    const d=autoScrollDelta(state.value.settings.autoScrollSpeed,elapsed,autoRemainder);autoRemainder=d.remainder
+    if(d.pixels)target.scrollTop+=d.pixels
+    if(target.scrollHeight-target.clientHeight-target.scrollTop<=2){
+      const last=renderIndices.value[renderIndices.value.length-1]??chapterIndex.value
+      if(!state.value.settings.continuous||last>=b.chapters.length-1){stopAutoScroll('已到阅读末尾，自动滚屏暂停');return}
+      if(!paging.value)void loadAdjacent(1).then(ok=>{if(!ok&&autoScrolling.value&&!paging.value)stopAutoScroll('当前章节无法继续预载，自动滚屏暂停')})
+    }
+  }
+  autoFrame=requestAnimationFrame(tickAutoScroll)
+}
+function toggleAutoScroll(){
+  if(autoScrolling.value){stopAutoScroll();return}
+  if(!book.value||screen.value!=='reader'||loadingChapter.value||chapterError.value||document.hidden)return
+  autoScrolling.value=true;autoTimestamp=0;autoRemainder=0
+  autoFrame=requestAnimationFrame(tickAutoScroll)
+}
+function stopOnBlur(){stopAutoScroll('窗口失焦，自动滚屏暂停')}
+function onVisibility(){if(document.hidden)stopAutoScroll('已离开阅读窗口，自动滚屏暂停')}
+async function chooseBook(b: Book, id?: string, keep = true,recordSession=true) {
+  if(book.value!==b||screen.value!=='reader')finishHistory()
+  stopAutoScroll()
   const generation = ++selectionGeneration
   screen.value = 'reader'
   state.value.activeBookId = b.id
@@ -218,7 +262,7 @@ async function chooseBook(b: Book, id?: string, keep = true) {
     if(generation!==selectionGeneration)return
     // When restoring near the end of a chapter, the following section must be
     // present before calculating the anchor or the viewport would clamp early.
-    if(state.value.settings.continuous&&b.position.anchor==='section'&&b.position.ratio>.65&&index+1<b.chapters.length){
+    if(state.value.settings.continuous&&(b.position.anchor==='section'||b.position.anchor==='text')&&b.position.ratio>.65&&index+1<b.chapters.length){
       try{
         await ensureChapterText(b,index+1)
         if(generation!==selectionGeneration)return
@@ -229,6 +273,7 @@ async function chooseBook(b: Book, id?: string, keep = true) {
       }
     }
     loadingChapter.value=false
+    if(recordSession)startHistory(b)
     await restoreScroll(b.position,generation)
     if(generation===selectionGeneration)void fillShortReader(generation)
   } catch (e) {
@@ -238,7 +283,7 @@ async function chooseBook(b: Book, id?: string, keep = true) {
   }
 }
 function showShelf() {
-  selectionGeneration++
+  finishHistory();stopAutoScroll();selectionGeneration++
   screen.value = 'shelf'; loadingChapter.value = false; chapterError.value = '';paging.value=false;pagingError.value='';renderIndices.value=[]
   flushReading()
 }
@@ -246,11 +291,20 @@ async function openWorkspace(nextTab: Tab) {
   const b = book.value
   if(state.value.settings.layout!=='workbench'){state.value.settings.layout = 'workbench';persist()}
   screen.value = 'reader'; tab.value = nextTab
-  if (b) await chooseBook(b)
+  if (b) await chooseBook(b,undefined,true,nextTab==='library')
 }
 function openFromShelf(b: Book) {
   tab.value = 'library'
   void chooseBook(b)
+}
+function openHistory(entry:ReadingHistoryEntry){
+  const b=state.value.books.find(x=>x.id===entry.bookId)
+  if(!b||!canOpenHistory(entry,b)){status.value='历史位置已失效（书籍或来源已变更）';return}
+  b.position={...entry.position};tab.value='library';void chooseBook(b,entry.position.chapterId)
+}
+function clearHistory(){
+  if(!window.confirm('清除本地阅读历史？书架、当前进度及书签不受影响。'))return
+  state.value.history=[];activeHistoryId='';persist()
 }
 function move(delta: number) {
   const b = book.value, next = b?.chapters[chapterIndex.value + delta]
@@ -264,7 +318,8 @@ function onScroll() {
     const id=b.chapters[position.index]?.id
     if(id){
       if(b.position.chapterId!==id)b.lastReadAt=Date.now()
-      b.position={chapterId:id,ratio:position.ratio,anchor:'section'}
+      const offset=captureTextOffset(target,position.index)
+      b.position=offset===undefined?{chapterId:id,ratio:position.ratio,anchor:'section'}:{chapterId:id,ratio:position.ratio,anchor:'text',offset}
       queueReading(b)
     }
   }
@@ -274,6 +329,7 @@ function onScroll() {
   else if(target.scrollTop<80)void loadAdjacent(-1)
 }
 function onReaderWheel(event:WheelEvent){
+  stopAutoScroll()
   const target=reader.value
   if(!target||!state.value.settings.continuous||restoring)return
   if(event.deltaY>0&&target.scrollHeight-target.clientHeight-target.scrollTop<100)void loadAdjacent(1)
@@ -519,7 +575,7 @@ async function changeSource(result:SearchResult){
     const duplicate=state.value.books.some(x=>x.id!==b.id&&x.sourceId===replacement.sourceId&&x.url===replacement.url)
     if(duplicate)throw new Error('书架已有这个来源的书籍，避免重复覆盖')
     ensureSnapshotCapacity({...state.value,books:state.value.books.map(x=>x===b?replacement:x)})
-    const i=state.value.books.indexOf(b);state.value.books[i]=replacement
+    finishHistory();const i=state.value.books.indexOf(b);state.value.books[i]=replacement
     switchCandidates.value=[];switchFor.value='';textGeneration++;textMatches.value=[];textFor.value='';textSearching.value=false
     await chooseBook(state.value.books[i]!)
     status.value='换源成功，已匹配原章节；未混用旧正文'
@@ -603,6 +659,8 @@ function deleteBook(b: Book) {
   if(maintenance.value)return
   if (!window.confirm('从 ZRead 书架移除《' + b.title + '》及本地缓存？原始 TXT/EPUB 文件不受影响。')) return
   const wasActive = state.value.activeBookId === b.id
+  if(wasActive){finishHistory();stopAutoScroll()}
+  state.value.history=state.value.history.filter(h=>h.bookId!==b.id)
   state.value.books = state.value.books.filter(x => x.id !== b.id)
   if (wasActive) {
     selectionGeneration++; state.value.activeBookId = ''; loadingChapter.value = false; chapterError.value = '';renderIndices.value=[];paging.value=false;pagingError.value=''
@@ -628,6 +686,7 @@ async function changeSettings(patch:Partial<ReaderSettings>){
   persist()
 }
 function pageScroll(direction:1|-1){
+  stopAutoScroll()
   const target=reader.value
   if(!target)return
   target.scrollBy({top:direction*Math.max(40,target.clientHeight-48),behavior:'auto'})
@@ -654,10 +713,12 @@ onMounted(async () => {
   try { state.value = await loadState(); ready.value = true
   } catch (e) { fatal.value = '读取本地数据失败，已暂停写入以保护原数据：' + String(e) }
   window.addEventListener('keydown', keyboard)
+  document.addEventListener('visibilitychange',onVisibility)
+  window.addEventListener('blur',stopOnBlur)
   window.addEventListener('pagehide',flushReading)
 })
 onUnmounted(() => {
-  window.removeEventListener('keydown', keyboard);window.removeEventListener('pagehide',flushReading);if(saveTimer)persist();else flushReading()
+  window.removeEventListener('keydown', keyboard);document.removeEventListener('visibilitychange',onVisibility);window.removeEventListener('blur',stopOnBlur);stopAutoScroll();finishHistory();window.removeEventListener('pagehide',flushReading);if(saveTimer)persist();else flushReading()
 })
 </script>
 
@@ -674,14 +735,14 @@ onUnmounted(() => {
       </template>
       <span class="grow"></span>
       <button @click="changeSettings({theme:state.settings.theme==='dark'?'light':'dark'})">主题</button>
-      <button @click="showSettings=true">阅读设置</button>
+      <button @click="stopAutoScroll();showSettings=true">阅读设置</button>
       <button @click="persist" :disabled="!ready">保存</button>
       <button @click="showAbout=true">关于</button>
     </header>
     <p v-if="fatal" class="banner error">{{fatal}}</p>
     <p v-else-if="!ready" class="banner">正在读取本地数据…</p>
     <BookShelf v-else-if="screen==='shelf'" :books="state.books" :active-book-id="state.activeBookId"
-      :busy="busy" :source-count="state.sources.length" @open="openFromShelf" @remove="deleteBook"
+      :busy="busy" :source-count="state.sources.length" :history="state.history" @history-open="openHistory" @history-clear="clearHistory" @open="openFromShelf" @remove="deleteBook"
       @import="fileInput?.click()" @group="setBookGroup" @sources="openWorkspace('sources')" @search="openWorkspace('search')" />
     <div v-else class="workarea">
       <nav v-if="state.settings.layout==='workbench'" class="activity">
@@ -786,6 +847,7 @@ onUnmounted(() => {
           <button @click="move(-1)" :disabled="chapterIndex<=0">‹ 上一章</button>
           <span class="title">{{book?.title || '未打开书籍'}}<template v-if="chapter"> / {{chapter.title}}</template></span>
           <button @click="move(1)" :disabled="!book || chapterIndex>=book.chapters.length-1">下一章 ›</button>
+          <button :disabled="!book||loadingChapter" @click="toggleAutoScroll">{{autoScrolling?'暂停滚屏':'自动滚屏'}}</button>
           <button v-if="state.settings.layout==='workbench'" :disabled="!book||loadingChapter" title="添加当前书签" @click="tab='find';addBookmark()">☆</button>
           <label v-if="state.settings.layout==='workbench'"><input type="checkbox" :checked="state.settings.continuous" @change="toggleContinuous"> 连续阅读</label>
           <label v-if="state.settings.layout==='workbench'">字号 <input type="number" min="12" max="36" :value="state.settings.fontSize" @change="changeSettings({fontSize:Number(($event.target as HTMLInputElement).value)})"></label>
@@ -823,13 +885,14 @@ onUnmounted(() => {
         <label>字号 <input aria-label="设置字号" type="number" min="12" max="36" :value="state.settings.fontSize" @change="changeSettings({fontSize:Number(($event.target as HTMLInputElement).value)})"></label>
         <label>行距 <input aria-label="设置行距" type="number" min="1.2" max="2.8" step=".1" :value="state.settings.lineHeight" @change="changeSettings({lineHeight:Number(($event.target as HTMLInputElement).value)})"></label>
         <label>正文宽度 <input aria-label="设置正文宽度" type="number" min="480" max="1400" step="40" :value="state.settings.readerWidth" @change="changeSettings({readerWidth:Number(($event.target as HTMLInputElement).value)})"></label>
+        <label>自动滚屏速度(px/s) <input aria-label="滚屏速度" type="number" min="10" max="180" step="5" :value="state.settings.autoScrollSpeed" @change="changeSettings({autoScrollSpeed:Number(($event.target as HTMLInputElement).value)})"></label>
         <label><input type="checkbox" :checked="state.settings.shortcuts" @change="changeSettings({shortcuts:($event.target as HTMLInputElement).checked})"> 启用应用内阅读快捷键</label>
         <p class="muted">Alt+←/→ 切章；PageUp/PageDown 滚动；Ctrl+F 检索；Ctrl+B 切换精简阅读；Esc 恢复。仅应用内生效。</p>
-        <button @click="changeSettings({fontSize:17,lineHeight:1.8,readerWidth:840,font:'mono',theme:'dark',shortcuts:true})">恢复默认排版</button>
+        <button @click="changeSettings({fontSize:17,lineHeight:1.8,readerWidth:840,font:'mono',theme:'dark',shortcuts:true,autoScrollSpeed:45})">恢复默认排版</button>
       </section>
     </div>
     <div v-if="showAbout"  class="about-overlay" @click.self="showAbout=false">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.0 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.1 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>

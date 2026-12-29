@@ -30,7 +30,7 @@ export async function loadState(): Promise<State> {
   if (!raw) return initialState()
   const parsed = JSON.parse(raw) as State
   if (parsed.version !== 1 || !Array.isArray(parsed.books) || !Array.isArray(parsed.sources) || !parsed.settings) throw new Error('数据格式不兼容')
-  return mergeReadingOverlay({ ...initialState(), ...parsed, sources: parsed.sources.map(recheckSource), settings: normalizeReaderSettings(parsed.settings) },overlay)
+  return mergeReadingOverlay({ ...initialState(), ...parsed, sources: parsed.sources.map(recheckSource), history:Array.isArray(parsed.history)?parsed.history.slice(0,200):[],settings: normalizeReaderSettings(parsed.settings) },overlay)
 }
 export async function saveState(state: State|string): Promise<void> {
   const raw = typeof state==='string'?state:JSON.stringify(state)

@@ -38,3 +38,7 @@ button.primary{background:var(--accent);color:white}button.primary:hover:not(:di
 .settings-panel p{margin:4px 0}
 .source-editor textarea{display:block;width:100%;height:min(440px,50vh);resize:vertical;background:var(--bg);color:var(--fg);padding:10px;border:1px solid var(--border);font:12px Consolas,monospace;line-height:1.55;white-space:pre}
 .source-editor p,.source-editor li{overflow-wrap:anywhere}
+.history-panel{background:var(--panel);border:1px solid var(--border);border-radius:4px;margin:0 0 14px;padding:10px 14px}
+.history-row{display:flex;align-items:center;justify-content:space-between;border-top:1px solid var(--border);gap:12px;padding:8px 0}
+.history-row>div{display:grid;gap:4px;min-width:0;overflow-wrap:anywhere}
+.history-row button{flex-shrink:0}
