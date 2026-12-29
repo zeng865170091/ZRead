@@ -68,7 +68,7 @@ export function safeHeaders(raw:unknown,origin:string):Record<string,string>{
 }
 function substitute(value:string,keyword:string,page:number,encoded:boolean,charset:'utf8'|'gbk'|'gb18030'):string{
   if(/<\s*\/?\s*js\b|@js:|@get:|@put:/i.test(value))throw new Error('暂不执行 URL 或请求体脚本')
-  const output=value.replace(/\{\{key\}\}/g,encoded?encodeQueryKeyword(keyword,charset):keyword).replace(/\{\{page\}\}/g,String(page))
+  const output=value.replace(/\{\{key\}\}/g,()=>encoded?encodeQueryKeyword(keyword,charset):keyword).replace(/\{\{page\}\}/g,String(page))
   if(/\{\{|\}\}/.test(output))throw new Error('暂不支持其他动态 URL/请求体模板')
   return output
 }

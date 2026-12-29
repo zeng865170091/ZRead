@@ -1,6 +1,6 @@
 import { markRaw } from 'vue'
 import {MAX_SOURCE_RECORDS} from './importLimits'
-import {compileSearchRequest,sameOriginUrl,safeHeaders,sourceGetOptions,type RequestOptions} from './legado/requests'
+import {compileSearchRequest,sameOriginUrl,safeHeaders,sourceGetOptions,type RequestOptions,type RequestPlan} from './legado/requests'
 export {compileSearchRequest} from './legado/requests'
 import type { Book, Chapter, Source, SearchResult } from './models'
 import { parseResponse, listRule, valueRule, cleanText, inspectRule, assertDeclarative, type Context } from './legado/rules'
@@ -83,7 +83,10 @@ export function recheckSource(source:Source):Source{
 const requireSupported = (source: Source) => { if (!source.enabled || source.problems.length) throw new Error('该书源未启用或规则不兼容') }
 export async function searchSource(source: Source, keyword: string, fetch: FetchHtml): Promise<SearchResult[]> {
   requireSupported(source)
-  const plan=compileSearchRequest(str(source.raw.bookSourceUrl),str(source.raw.searchUrl),keyword,1,source.raw.header),url=plan.url
+  return searchPage(source,compileSearchRequest(str(source.raw.bookSourceUrl),str(source.raw.searchUrl),keyword,1,source.raw.header),fetch)
+}
+async function searchPage(source:Source,plan:RequestPlan,fetch:FetchHtml):Promise<SearchResult[]>{
+  const url=plan.url
   const d = parseResponse(await fetch(source.origin, url,plan.options)); const rule = obj(source.raw.ruleSearch)
   let rejected=0
   const results=listRule(d, str(rule.bookList)).slice(0,100).flatMap(el => {
@@ -93,6 +96,33 @@ export async function searchSource(source: Source, keyword: string, fetch: Fetch
   })
   if(!results.length&&rejected)throw new Error('搜索结果地址未通过同源或 URL 参数检查')
   return results
+}
+export async function searchSourcePages(source:Source,keyword:string,fetch:FetchHtml,maxPages:number,active:()=>boolean=()=>true):Promise<{results:SearchResult[];warning?:string;pages:number}>{
+  requireSupported(source)
+  const results:SearchResult[]=[],seen=new Set<string>(),seenPlan=new Set<string>()
+  let pages=0
+  const limit=Math.min(3,Math.max(1,Number.isInteger(maxPages)?maxPages:1))
+  for(let page=1;page<=limit&&active();page++){
+    try{
+      const plan=compileSearchRequest(str(source.raw.bookSourceUrl),str(source.raw.searchUrl),keyword,page,source.raw.header)
+      const key=JSON.stringify(plan)
+      if(seenPlan.has(key))break // no explicit pagination, do not refetch
+      seenPlan.add(key)
+      const found=await searchPage(source,plan,fetch)
+      if(!active())break
+      pages++
+      let additions=0
+      for(const result of found){
+        if(seen.has(result.url))continue
+        seen.add(result.url);results.push(result);additions++
+      }
+      if(!additions)break
+    }catch(e){
+      if(!results.length)throw e
+      return {results,pages,warning:'第 '+page+' 页失败：'+String(e instanceof Error?e.message:e)}
+    }
+  }
+  return {results,pages}
 }
 export async function openOnlineBook(source: Source, result: SearchResult, fetch: FetchHtml): Promise<Book> {
   requireSupported(source)

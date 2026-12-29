@@ -12,13 +12,15 @@ export interface Source {
 }
 export interface SearchResult { sourceId: string; title: string; author: string; url: string }
 export type Layout = 'workbench' | 'compact' | 'line'
+export type ReaderFont = 'mono'|'sans'|'serif'
+export type ReaderTheme = 'dark'|'light'|'warm'
 export interface State {
   version: 1; books: Book[]; sources: Source[]; activeBookId: string;
-  settings: { layout: Layout; theme: 'dark' | 'light'; fontSize: number; lineHeight: number; continuous: boolean };
+  settings: { layout: Layout; theme: ReaderTheme; fontSize: number; lineHeight: number; continuous: boolean; font:ReaderFont; readerWidth:number; shortcuts:boolean };
 }
 export const initialState = (): State => ({
   version: 1, books: [], sources: [], activeBookId: '',
-  settings: { layout: 'workbench', theme: 'dark', fontSize: 17, lineHeight: 1.8, continuous: true }
+  settings: { layout: 'workbench', theme: 'dark', fontSize: 17, lineHeight: 1.8, continuous: true, font:'mono',readerWidth:840,shortcuts:true }
 })
 
 export function bookProgress(book: Book): number {

@@ -1,6 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { initialState, type State } from './models'
 import { recheckSource } from './sources'
+import {normalizeReaderSettings} from './readerSettings'
 import type {RequestOptions} from './legado/requests'
 let dbPromise: Promise<IDBDatabase> | undefined
 function db(): Promise<IDBDatabase> {
@@ -24,7 +25,7 @@ export async function loadState(): Promise<State> {
   if (!raw) return initialState()
   const parsed = JSON.parse(raw) as State
   if (parsed.version !== 1 || !Array.isArray(parsed.books) || !Array.isArray(parsed.sources) || !parsed.settings) throw new Error('数据格式不兼容')
-  return { ...initialState(), ...parsed, sources: parsed.sources.map(recheckSource), settings: { ...initialState().settings, ...parsed.settings } }
+  return { ...initialState(), ...parsed, sources: parsed.sources.map(recheckSource), settings: normalizeReaderSettings(parsed.settings) }
 }
 export async function saveState(state: State|string): Promise<void> {
   const raw = typeof state==='string'?state:JSON.stringify(state)
