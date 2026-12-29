@@ -7,7 +7,10 @@ import thirdParty from '../THIRD_PARTY_NOTICES.md?raw'
 const licenseTexts=import.meta.glob('../LICENSES/*.txt',{eager:true,query:'?raw',import:'default'}) as Record<string,string>
 const showAbout=ref(false)
 import { importTxt } from './local'
-import { importSources, searchSource, openOnlineBook, loadChapter } from './sources'
+import { searchSource, openOnlineBook, loadChapter } from './sources'
+import {importSourceFile} from './sourceImport'
+import {ensureSnapshotCapacity} from './importLimits'
+import {MAX_READER_WINDOW,extendReaderWindow,locateReadingPosition} from './continuous'
 import { loadState, saveState, fetchHtml } from './storage'
 
 const state = ref(initialState())
@@ -24,12 +27,18 @@ const screen = ref<'shelf'|'reader'>('shelf')
 const fileInput = ref<HTMLInputElement>(), sourceInput = ref<HTMLInputElement>(), reader = ref<HTMLElement>()
 const query = ref(''), results = ref<SearchResult[]>([]), searching = ref(false), errors = ref<string[]>([])
 const busy = ref(false), loadingChapter = ref(false), chapterError = ref('')
+const renderIndices=ref<number[]>([]),paging=ref(false),pagingError=ref(''),pagingDirection=ref<1|-1>(1)
+const pendingChapterLoads=new Map<string,Promise<void>>()
 let selectionGeneration = 0, searchGeneration = 0
 let saveTimer: ReturnType<typeof setTimeout> | undefined, restoring = false
 let pendingSnapshot:string|undefined,writing=false
 const book = computed(() => state.value.books.find(b => b.id === state.value.activeBookId))
 const chapterIndex = computed(() => book.value?.chapters.findIndex(c => c.id === book.value?.position.chapterId) ?? -1)
 const chapter = computed(() => book.value?.chapters[chapterIndex.value])
+const visibleChapters=computed(()=>renderIndices.value.flatMap(index=>{
+  const c=book.value?.chapters[index]
+  return c?[{index,c}]:[]
+}))
 const progress = computed(() => book.value ? bookProgress(book.value) : 0)
 const enabledCount = computed(() => state.value.sources.filter(s => s.enabled && !s.problems.length).length)
 function persist() {
@@ -60,12 +69,87 @@ function scheduleSave() {
 watch(state, scheduleSave, { deep: true })
 function message(e: unknown) { status.value = e instanceof Error ? e.message : String(e) }
 function currentSource(id?: string) { return state.value.sources.find(s => s.id === id) }
-async function restoreScroll(ratio: number) {
-  restoring = true
+function readMetrics(){
+  const target=reader.value
+  if(!target)return []
+  const top=target.getBoundingClientRect().top
+  return [...target.querySelectorAll<HTMLElement>('.reader-chapter')].map(el=>{
+    const rect=el.getBoundingClientRect()
+    return {index:Number(el.dataset.chapterIndex),top:rect.top-top+target.scrollTop,height:rect.height}
+  })
+}
+function afterFrame():Promise<void>{return new Promise(resolve=>requestAnimationFrame(()=>resolve()))}
+async function restoreScroll(position:Book['position'],generation=selectionGeneration){
+  restoring=true
   await nextTick()
-  if (reader.value) reader.value.scrollTop = Math.max(0, reader.value.scrollHeight - reader.value.clientHeight) * ratio
-  await nextTick()
-  restoring = false
+  if(generation!==selectionGeneration)return
+  const target=reader.value, metric=readMetrics().find(s=>s.index===chapterIndex.value)
+  if(target&&metric){
+    // Legacy saved positions used the scrollable height of a single chapter.
+    // New positions are relative to a section rather than the whole loaded window.
+    const span=position.anchor==='section'?metric.height:Math.max(0,metric.height-target.clientHeight)
+    target.scrollTop=Math.max(0,metric.top-8+span*Math.max(0,Math.min(1,position.ratio)))
+  }
+  await afterFrame()
+  if(generation===selectionGeneration)restoring=false
+}
+async function ensureChapterText(b:Book,index:number):Promise<void>{
+  const c=b.chapters[index];if(!c)throw new Error('章节不存在')
+  if(c.text!==undefined)return
+  const key=b.id+'::'+c.id
+  const existing=pendingChapterLoads.get(key);if(existing)return existing
+  const p=(async()=>{
+    const source=currentSource(b.sourceId)
+    if(!source)throw new Error('书源不存在，已缓存章节仍可阅读')
+    const content=await loadChapter(source,c,fetchHtml,b.chapters[index+1]?.url)
+    if(!content)throw new Error('未获取到正文')
+    c.text=content
+    try{ensureSnapshotCapacity(state.value)}catch(e){delete c.text;throw e}
+  })()
+  pendingChapterLoads.set(key,p)
+  try{await p}finally{if(pendingChapterLoads.get(key)===p)pendingChapterLoads.delete(key)}
+}
+async function loadAdjacent(direction:1|-1,retry=false):Promise<boolean>{
+  const b=book.value,target=reader.value
+  const generation=selectionGeneration
+  if(!b||!target||screen.value!=='reader'||loadingChapter.value||paging.value||!state.value.settings.continuous)return false
+  if(pagingError.value&&!retry)return false
+  const candidate=direction===1?(renderIndices.value[renderIndices.value.length-1]??-1)+1:(renderIndices.value[0]??0)-1
+  if(candidate<0||candidate>=b.chapters.length||!extendReaderWindow(renderIndices.value,direction,chapterIndex.value,b.chapters.length))return false
+  paging.value=true;pagingDirection.value=direction;pagingError.value=''
+  try{
+    await ensureChapterText(b,candidate)
+    if(generation!==selectionGeneration||b.id!==book.value?.id||screen.value!=='reader')return false
+    const next=extendReaderWindow(renderIndices.value,direction,chapterIndex.value,b.chapters.length)
+    if(!next||!next.includes(candidate))return false
+    const active=chapterIndex.value
+    const before=readMetrics().find(m=>m.index===active)
+    const scroll=target.scrollTop
+    restoring=true;renderIndices.value=next
+    await nextTick()
+    if(generation!==selectionGeneration)return false
+    const after=readMetrics().find(m=>m.index===active)
+    if(before&&after)target.scrollTop=scroll+after.top-before.top
+    await afterFrame()
+    if(generation===selectionGeneration)restoring=false
+    if(b.kind==='online')persist()
+    return true
+  }catch(e){
+    if(generation===selectionGeneration)pagingError.value=(direction===1?'下一章':'上一章')+'未加载：'+String(e instanceof Error?e.message:e)
+    return false
+  }finally{
+    if(generation===selectionGeneration){paging.value=false;restoring=false}
+  }
+}
+async function fillShortReader(generation:number){
+  // Load one neighbor up front; fill a short local chapter window only
+  // until it becomes scrollable, with strict caps on speculative online I/O.
+  if(!state.value.settings.continuous)return
+  const limit=book.value?.kind==='online'?2:MAX_READER_WINDOW
+  for(let i=0;i<limit&&generation===selectionGeneration;i++){
+    if(i>0&&reader.value&&reader.value.scrollHeight-reader.value.clientHeight>120)break
+    if(!await loadAdjacent(1))break
+  }
 }
 async function chooseBook(b: Book, id?: string, keep = true) {
   const generation = ++selectionGeneration
@@ -74,19 +158,29 @@ async function chooseBook(b: Book, id?: string, keep = true) {
   b.lastReadAt = Date.now()
   const c = b.chapters.find(ch => ch.id === (id || b.position.chapterId)) ?? b.chapters[0]
   if (!c) return
-  if (!keep || b.position.chapterId !== c.id) b.position = { chapterId: c.id, ratio: 0 }
-  chapterError.value = ''
+  if (!keep || b.position.chapterId !== c.id) b.position = { chapterId: c.id, ratio: 0, anchor:'section' }
+  const index=b.chapters.findIndex(ch=>ch.id===c.id)
+  renderIndices.value=[index];paging.value=false;pagingError.value='';chapterError.value=''
   if (state.value.settings.layout !== 'workbench') tab.value = 'library'
-  loadingChapter.value = c.text === undefined
+  loadingChapter.value = true
   try {
-    if (c.text === undefined) {
-      const source = currentSource(b.sourceId)
-      if (!source) throw new Error('书源不存在，已缓存章节仍可阅读')
-      const index=b.chapters.findIndex(ch=>ch.id===c.id)
-      c.text = await loadChapter(source, c, fetchHtml,b.chapters[index+1]?.url)
-      if (!c.text) throw new Error('未获取到正文')
+    await ensureChapterText(b,index)
+    if(generation!==selectionGeneration)return
+    // When restoring near the end of a chapter, the following section must be
+    // present before calculating the anchor or the viewport would clamp early.
+    if(state.value.settings.continuous&&b.position.anchor==='section'&&b.position.ratio>.65&&index+1<b.chapters.length){
+      try{
+        await ensureChapterText(b,index+1)
+        if(generation!==selectionGeneration)return
+        renderIndices.value=[index,index+1]
+      }catch(e){
+        if(generation!==selectionGeneration)return
+        pagingError.value='下一章未加载：'+String(e instanceof Error?e.message:e)
+      }
     }
-    if (generation === selectionGeneration) await restoreScroll(b.position.ratio)
+    loadingChapter.value=false
+    await restoreScroll(b.position,generation)
+    if(generation===selectionGeneration)void fillShortReader(generation)
   } catch (e) {
     if (generation === selectionGeneration) chapterError.value = String(e instanceof Error ? e.message : e)
   } finally {
@@ -96,7 +190,7 @@ async function chooseBook(b: Book, id?: string, keep = true) {
 }
 function showShelf() {
   selectionGeneration++
-  screen.value = 'shelf'; loadingChapter.value = false; chapterError.value = ''
+  screen.value = 'shelf'; loadingChapter.value = false; chapterError.value = '';paging.value=false;pagingError.value='';renderIndices.value=[]
   persist()
 }
 async function openWorkspace(nextTab: Tab) {
@@ -114,11 +208,32 @@ function move(delta: number) {
   if (b && next) void chooseBook(b, next.id, false)
 }
 function onScroll() {
-  if (restoring || loadingChapter.value || !reader.value || !book.value || !chapter.value?.text) return
-  const target = reader.value
-  const span = target.scrollHeight - target.clientHeight
-  book.value.position.ratio = span > 0 ? Math.min(1, Math.max(0, target.scrollTop / span)) : 0
-
+  if (restoring || loadingChapter.value || !reader.value || !book.value || chapterError.value) return
+  const target=reader.value,b=book.value
+  const position=locateReadingPosition(readMetrics(),target.scrollTop+8)
+  if(position){
+    const id=b.chapters[position.index]?.id
+    if(id){
+      if(b.position.chapterId!==id)b.lastReadAt=Date.now()
+      b.position={chapterId:id,ratio:position.ratio,anchor:'section'}
+    }
+  }
+  if(!state.value.settings.continuous)return
+  const remaining=target.scrollHeight-target.clientHeight-target.scrollTop
+  if(remaining<Math.max(240,target.clientHeight*.6))void loadAdjacent(1)
+  else if(target.scrollTop<80)void loadAdjacent(-1)
+}
+function onReaderWheel(event:WheelEvent){
+  const target=reader.value
+  if(!target||!state.value.settings.continuous||restoring)return
+  if(event.deltaY>0&&target.scrollHeight-target.clientHeight-target.scrollTop<100)void loadAdjacent(1)
+  if(event.deltaY<0&&target.scrollTop<80)void loadAdjacent(-1)
+}
+async function toggleContinuous(){
+  const b=book.value
+  state.value.settings.continuous=!state.value.settings.continuous
+  if(b)await chooseBook(b)
+  else persist()
 }
 async function addTxt(event: Event) {
   const input = event.target as HTMLInputElement
@@ -130,6 +245,7 @@ async function addTxt(event: Event) {
     for (const file of files) {
       try {
         const b = await importTxt(file)
+        ensureSnapshotCapacity({...state.value,books:[...state.value.books,b]})
         state.value.books.push(b); added++
       } catch (e) { failures.push(file.name + ': ' + String(e instanceof Error ? e.message : e)) }
     }
@@ -146,14 +262,20 @@ async function addSources(event: Event) {
   if (!files.length) return
   busy.value = true
   try {
-    const map = new Map(state.value.sources.map(s => [s.id, s])); let imported = 0, rejected = 0, duplicate = 0
+    let map = new Map(state.value.sources.map(s => [s.id, s])); let imported = 0, rejected = 0, duplicate = 0
     const failures: string[] = []
     for (const file of files) {
       try {
-        if (file.size > 32 * 1024 * 1024) throw new Error('单个书源文件不得超过 32 MiB')
-        const parsed = importSources(await file.text()); rejected += parsed.rejected;duplicate+=parsed.duplicates
-        for (const s of parsed.sources) { if (map.has(s.id)) { duplicate++; continue } map.set(s.id, s); imported++ }
-      } catch (e) { failures.push(file.name + ': ' + String(e instanceof Error ? e.message : e)) }
+        status.value='正在后台解析 '+file.name
+        const parsed = await importSourceFile(file)
+        const candidate=new Map(map);let added=0,existing=0
+        for(const source of parsed.sources){
+          if(candidate.has(source.id)){existing++;continue}
+          candidate.set(source.id,source);added++
+        }
+        ensureSnapshotCapacity({...state.value,sources:[...candidate.values()]})
+        map=candidate;imported+=added;duplicate+=existing+parsed.duplicates;rejected+=parsed.rejected
+      }catch(e){failures.push(file.name+': '+String(e instanceof Error?e.message:e))}
     }
     state.value.sources = [...map.values()]; tab.value = 'sources'
     if (screen.value === 'shelf') await openWorkspace('sources')
@@ -194,7 +316,7 @@ function deleteBook(b: Book) {
   const wasActive = state.value.activeBookId === b.id
   state.value.books = state.value.books.filter(x => x.id !== b.id)
   if (wasActive) {
-    selectionGeneration++; state.value.activeBookId = ''; loadingChapter.value = false; chapterError.value = ''
+    selectionGeneration++; state.value.activeBookId = ''; loadingChapter.value = false; chapterError.value = '';renderIndices.value=[];paging.value=false;pagingError.value=''
     if (screen.value === 'reader' && state.value.books[0]) void chooseBook(state.value.books[0])
   }
   persist()
@@ -204,8 +326,10 @@ function deleteSource(src: Source) {
   state.value.sources = state.value.sources.filter(s => s.id !== src.id); persist()
 }
 async function setLayout(layout: Layout) {
-  const ratio = book.value?.position.ratio ?? 0
-  state.value.settings.layout = layout; await restoreScroll(ratio); persist()
+  const position=book.value?.position
+  state.value.settings.layout = layout
+  if(position)await restoreScroll(position)
+  persist()
 }
 function keyboard(e: KeyboardEvent) {
   const t = e.target as HTMLElement | null
@@ -287,19 +411,27 @@ onUnmounted(() => {
           <button @click="move(-1)" :disabled="chapterIndex<=0">‹ 上一章</button>
           <span class="title">{{book?.title || '未打开书籍'}}<template v-if="chapter"> / {{chapter.title}}</template></span>
           <button @click="move(1)" :disabled="!book || chapterIndex>=book.chapters.length-1">下一章 ›</button>
+          <label v-if="state.settings.layout==='workbench'"><input type="checkbox" :checked="state.settings.continuous" @change="toggleContinuous"> 连续阅读</label>
           <label v-if="state.settings.layout==='workbench'">字号 <input type="number" min="12" max="36" v-model.number="state.settings.fontSize"></label>
         </div>
-        <div ref="reader" class="reader" @scroll="onScroll">
+        <div ref="reader" class="reader" @scroll="onScroll" @wheel.passive="onReaderWheel">
           <div v-if="loadingChapter" class="empty">载入章节…</div>
           <div v-else-if="chapterError" class="empty error">{{chapterError}} <button v-if="book" @click="chooseBook(book)">重试</button></div>
-          <article v-else-if="chapter?.text" class="text" :style="{fontSize:Math.max(12,Math.min(36,Number(state.settings.fontSize)||17))+'px',lineHeight:state.settings.lineHeight}">{{chapter.text}}</article>
+          <template v-else-if="visibleChapters.length && book">
+            <section v-for="{index,c} in visibleChapters" :key="book.id+':'+c.id" class="reader-chapter" :data-chapter-index="index">
+              <div v-if="state.settings.continuous" class="reader-chapter-title">{{c.title}}</div>
+              <article class="text" :style="{fontSize:Math.max(12,Math.min(36,Number(state.settings.fontSize)||17))+'px',lineHeight:state.settings.lineHeight}">{{c.text}}</article>
+            </section>
+            <p v-if="paging" class="muted chapter-tail">正在预加载章节…</p>
+            <p v-if="pagingError" class="error chapter-tail">{{pagingError}} <button @click="loadAdjacent(pagingDirection,true)">重试</button></p>
+          </template>
           <div v-else class="empty">导入一本书，开始阅读。<button @click="fileInput?.click()">导入 TXT</button><button @click="setLayout('workbench');tab='sources';sourceInput?.click()">导入书源</button></div>
         </div>
       </section>
     </div>
     <footer class="status"><span v-if="savingError" class="error">{{savingError}}</span><span v-else>{{status || 'Alt+← / → 切换章节 · Esc 恢复工作台'}}</span><span class="grow"></span><span v-if="book && screen==='reader'">{{progress}}% · {{chapterIndex+1}}/{{book.chapters.length}}</span></footer>
     <div v-if="showAbout" class="about-overlay" @click.self="showAbout=false">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.0 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.1 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>

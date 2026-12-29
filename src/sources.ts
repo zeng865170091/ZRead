@@ -1,4 +1,5 @@
 import { markRaw } from 'vue'
+import {MAX_SOURCE_RECORDS} from './importLimits'
 import type { Book, Chapter, Source, SearchResult } from './models'
 import { parseResponse, listRule, valueRule, cleanText, inspectRule, assertDeclarative, type Context } from './legado/rules'
 type Dict = Record<string, unknown>
@@ -74,7 +75,7 @@ export function inspectSource(raw: Dict): string[] {
 export function importSources(text: string): { sources: Source[]; rejected: number; duplicates:number } {
   const parsed: unknown = JSON.parse(text)
   const rows: unknown[] = Array.isArray(parsed) ? parsed : [parsed]
-  if (rows.length > 5000) throw new Error('每次最多导入 5000 个书源')
+  if (rows.length > MAX_SOURCE_RECORDS) throw new Error('每次最多导入 '+MAX_SOURCE_RECORDS+' 个书源')
   let rejected = 0,duplicates=0; const sources = new Map<string, Source>()
   for (const row of rows) {
     const raw = obj(row); const name = str(raw.bookSourceName); const address = str(raw.bookSourceUrl)

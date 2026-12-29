@@ -2,7 +2,7 @@ export interface Chapter { id: string; title: string; text?: string; url?: strin
 export interface Book {
   id: string; title: string; author: string; kind: 'local' | 'online';
   sourceId?: string; url?: string; chapters: Chapter[]; lastReadAt?: number;
-  position: { chapterId: string; ratio: number };
+  position: { chapterId: string; ratio: number; anchor?: 'section' };
 }
 export interface Source {
   id: string; name: string; group: string; origin: string; enabled: boolean;
@@ -12,11 +12,11 @@ export interface SearchResult { sourceId: string; title: string; author: string;
 export type Layout = 'workbench' | 'compact' | 'line'
 export interface State {
   version: 1; books: Book[]; sources: Source[]; activeBookId: string;
-  settings: { layout: Layout; theme: 'dark' | 'light'; fontSize: number; lineHeight: number };
+  settings: { layout: Layout; theme: 'dark' | 'light'; fontSize: number; lineHeight: number; continuous: boolean };
 }
 export const initialState = (): State => ({
   version: 1, books: [], sources: [], activeBookId: '',
-  settings: { layout: 'workbench', theme: 'dark', fontSize: 17, lineHeight: 1.8 }
+  settings: { layout: 'workbench', theme: 'dark', fontSize: 17, lineHeight: 1.8, continuous: true }
 })
 
 export function bookProgress(book: Book): number {

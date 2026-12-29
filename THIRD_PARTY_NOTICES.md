@@ -1,4 +1,4 @@
-# ZRead 0.2.0 source and third-party notices
+# ZRead 0.2.x source and third-party notices
 
 ZRead 0.1.x original code: Copyright (c) 2026 Zyq_Frank; the original MIT
 notice is preserved in LICENSES/ZRead-MIT.txt. The combined 0.2.0 work is

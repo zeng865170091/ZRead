@@ -1,4 +1,5 @@
 import type { Book, Chapter } from './models'
+import {assertFileSize,MAX_TXT_FILE_BYTES} from './importLimits'
 export function decodeTxt(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer)
   if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(buffer)
@@ -35,7 +36,7 @@ export function parseTxt(text: string): Chapter[] {
   }).map((c, i) => ({ ...c, id: 'chapter-' + i }))
 }
 export async function importTxt(file: File): Promise<Book> {
-  if (file.size > 20 * 1024 * 1024) throw new Error('基础版单个 TXT 文件上限为 20 MiB')
+  assertFileSize(file.size,MAX_TXT_FILE_BYTES,'TXT 文件')
   const chapters = parseTxt(decodeTxt(await file.arrayBuffer()))
   if (!chapters.length) throw new Error('没有可阅读的正文')
   return { id: crypto.randomUUID(), title: file.name.replace(/\.txt$/i, ''), author: '', kind: 'local', chapters,

@@ -3,7 +3,7 @@ use tauri::Manager;
 use rusqlite::{params, Connection, OptionalExtension};
 use url::Url;
 
-const MAX_STATE: usize = 64 * 1024 * 1024;
+const MAX_STATE: usize = 128 * 1024 * 1024;
 const MAX_HTML: usize = 2 * 1024 * 1024;
 fn database(app: &tauri::AppHandle) -> Result<Connection, String> {
     let path = app.path().app_data_dir().map_err(|e| e.to_string())?;
@@ -20,7 +20,7 @@ fn load_state(app: tauri::AppHandle) -> Result<Option<String>, String> {
 }
 #[tauri::command]
 fn save_state(app: tauri::AppHandle, value: String) -> Result<(), String> {
-    if value.len() > MAX_STATE {return Err("本地数据库快照超过 64 MiB，请清理缓存或书籍".into());}
+    if value.len() > MAX_STATE {return Err("本地数据库快照超过 128 MiB，请清理缓存或书籍".into());}
     let parsed: serde_json::Value = serde_json::from_str(&value).map_err(|e| e.to_string())?;
     if parsed["version"] != 1 || !parsed["books"].is_array() || !parsed["sources"].is_array() {
         return Err("数据结构不正确".into());
