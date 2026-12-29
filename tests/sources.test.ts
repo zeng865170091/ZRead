@@ -21,8 +21,8 @@ describe('book source JSON', () => {
     const result=importSources(JSON.stringify([base,{bookSourceName:'wrong',bookSourceUrl:'file:///a'},{}]))
     expect(result.sources).toHaveLength(1);expect(result.rejected).toBe(2)
   })
-  it('does not report multi-page rules as compatible', () => {
-    const s=importSources(JSON.stringify({...base,ruleContent:{content:'@css:p',nextContentUrl:'@css:.next@href'}})).sources[0]!
+  it('supports declared content pagination but keeps dynamic WebView disabled', () => {
+    const s=importSources(JSON.stringify({...base,ruleContent:{content:'@css:p',nextContentUrl:'@css:.next@href',webJs:'dynamic()'}})).sources[0]!
     expect(s.enabled).toBe(false)
   })
   it('rejects cross-origin links and removes fragments', () => {

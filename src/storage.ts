@@ -1,5 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { initialState, type State } from './models'
+import { recheckSource } from './sources'
 let dbPromise: Promise<IDBDatabase> | undefined
 function db(): Promise<IDBDatabase> {
   if (!dbPromise) dbPromise = new Promise((resolve, reject) => {
@@ -22,10 +23,10 @@ export async function loadState(): Promise<State> {
   if (!raw) return initialState()
   const parsed = JSON.parse(raw) as State
   if (parsed.version !== 1 || !Array.isArray(parsed.books) || !Array.isArray(parsed.sources) || !parsed.settings) throw new Error('数据格式不兼容')
-  return { ...initialState(), ...parsed, settings: { ...initialState().settings, ...parsed.settings } }
+  return { ...initialState(), ...parsed, sources: parsed.sources.map(recheckSource), settings: { ...initialState().settings, ...parsed.settings } }
 }
-export async function saveState(state: State): Promise<void> {
-  const raw = JSON.stringify(state)
+export async function saveState(state: State|string): Promise<void> {
+  const raw = typeof state==='string'?state:JSON.stringify(state)
   if (isTauri()) { await invoke('save_state', { value: raw }); return }
   const d = await db()
   await new Promise<void>((resolve, reject) => {

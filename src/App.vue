@@ -2,6 +2,10 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { initialState, bookProgress, type Book, type SearchResult, type Source, type Layout } from './models'
 import BookShelf from './BookShelf.vue'
+import gplLicense from '../LICENSE?raw'
+import thirdParty from '../THIRD_PARTY_NOTICES.md?raw'
+const licenseTexts=import.meta.glob('../LICENSES/*.txt',{eager:true,query:'?raw',import:'default'}) as Record<string,string>
+const showAbout=ref(false)
 import { importTxt } from './local'
 import { importSources, searchSource, openOnlineBook, loadChapter } from './sources'
 import { loadState, saveState, fetchHtml } from './storage'
@@ -10,12 +14,19 @@ const state = ref(initialState())
 const ready = ref(false), fatal = ref(''), status = ref(''), savingError = ref('')
 type Tab = 'library'|'sources'|'search'
 const tab = ref<Tab>('library')
+const sourceFilter = ref(''), sourcePage=ref(1)
+const filteredSources=computed(()=>{const k=sourceFilter.value.trim().toLowerCase();return state.value.sources.filter(s=>!k||(s.name+' '+s.group+' '+s.origin).toLowerCase().includes(k))})
+const sourceTotalPages=computed(()=>Math.max(1,Math.ceil(filteredSources.value.length/60)))
+const visibleSources=computed(()=>filteredSources.value.slice((sourcePage.value-1)*60,sourcePage.value*60))
+watch(sourceFilter,()=>{sourcePage.value=1})
+watch(sourceTotalPages,page=>{sourcePage.value=Math.min(page,sourcePage.value)})
 const screen = ref<'shelf'|'reader'>('shelf')
 const fileInput = ref<HTMLInputElement>(), sourceInput = ref<HTMLInputElement>(), reader = ref<HTMLElement>()
 const query = ref(''), results = ref<SearchResult[]>([]), searching = ref(false), errors = ref<string[]>([])
 const busy = ref(false), loadingChapter = ref(false), chapterError = ref('')
-let selectionGeneration = 0, searchGeneration = 0, scrollTimer: ReturnType<typeof setTimeout> | undefined
-let saveTimer: ReturnType<typeof setTimeout> | undefined, writeQueue = Promise.resolve(), restoring = false
+let selectionGeneration = 0, searchGeneration = 0
+let saveTimer: ReturnType<typeof setTimeout> | undefined, restoring = false
+let pendingSnapshot:string|undefined,writing=false
 const book = computed(() => state.value.books.find(b => b.id === state.value.activeBookId))
 const chapterIndex = computed(() => book.value?.chapters.findIndex(c => c.id === book.value?.position.chapterId) ?? -1)
 const chapter = computed(() => book.value?.chapters[chapterIndex.value])
@@ -25,14 +36,26 @@ function persist() {
   if (!ready.value) return
   if (saveTimer) clearTimeout(saveTimer)
   saveTimer = undefined
-  // Serialize snapshots; an older asynchronous write must never replace a newer snapshot.
-  const snapshot = JSON.parse(JSON.stringify(state.value))
-  writeQueue = writeQueue.catch(() => {}).then(() => saveState(snapshot)).then(() => { savingError.value = '' }, e => { savingError.value = '保存失败：' + String(e) })
+  // One active write and one latest queued snapshot, instead of accumulating
+  // one large SQLite payload for every scroll event.
+  try {pendingSnapshot=JSON.stringify(state.value)}
+  catch(e){savingError.value='保存失败：'+String(e);return}
+  if(!writing)void drainWrites()
+}
+async function drainWrites(){
+  writing=true
+  try{
+    while(pendingSnapshot!==undefined){
+      const snapshot=pendingSnapshot;pendingSnapshot=undefined
+      try{await saveState(snapshot);savingError.value=''}
+      catch(e){savingError.value='保存失败：'+String(e)}
+    }
+  }finally{writing=false}
 }
 function scheduleSave() {
   if (!ready.value) return
   if (saveTimer) clearTimeout(saveTimer)
-  saveTimer = setTimeout(persist, 300)
+  saveTimer = setTimeout(persist, 800)
 }
 watch(state, scheduleSave, { deep: true })
 function message(e: unknown) { status.value = e instanceof Error ? e.message : String(e) }
@@ -59,7 +82,8 @@ async function chooseBook(b: Book, id?: string, keep = true) {
     if (c.text === undefined) {
       const source = currentSource(b.sourceId)
       if (!source) throw new Error('书源不存在，已缓存章节仍可阅读')
-      c.text = await loadChapter(source, c, fetchHtml)
+      const index=b.chapters.findIndex(ch=>ch.id===c.id)
+      c.text = await loadChapter(source, c, fetchHtml,b.chapters[index+1]?.url)
       if (!c.text) throw new Error('未获取到正文')
     }
     if (generation === selectionGeneration) await restoreScroll(b.position.ratio)
@@ -94,8 +118,7 @@ function onScroll() {
   const target = reader.value
   const span = target.scrollHeight - target.clientHeight
   book.value.position.ratio = span > 0 ? Math.min(1, Math.max(0, target.scrollTop / span)) : 0
-  if (scrollTimer) clearTimeout(scrollTimer)
-  scrollTimer = setTimeout(persist, 250)
+
 }
 async function addTxt(event: Event) {
   const input = event.target as HTMLInputElement
@@ -127,14 +150,14 @@ async function addSources(event: Event) {
     const failures: string[] = []
     for (const file of files) {
       try {
-        if (file.size > 5 * 1024 * 1024) throw new Error('单个书源文件不得超过 5 MiB')
-        const parsed = importSources(await file.text()); rejected += parsed.rejected
+        if (file.size > 32 * 1024 * 1024) throw new Error('单个书源文件不得超过 32 MiB')
+        const parsed = importSources(await file.text()); rejected += parsed.rejected;duplicate+=parsed.duplicates
         for (const s of parsed.sources) { if (map.has(s.id)) { duplicate++; continue } map.set(s.id, s); imported++ }
       } catch (e) { failures.push(file.name + ': ' + String(e instanceof Error ? e.message : e)) }
     }
     state.value.sources = [...map.values()]; tab.value = 'sources'
     if (screen.value === 'shelf') await openWorkspace('sources')
-    status.value = '新增 ' + imported + ' 个，跳过重复 ' + duplicate + ' 个，无效 ' + rejected + ' 个。复杂规则保留但默认禁用。' + failures.join('；')
+    status.value = '新增 ' + imported + ' 个，跳过重复 ' + duplicate + ' 个，无效 ' + rejected + ' 个。不兼容规则保留但默认禁用。' + failures.join('；')
   } finally { busy.value = false; persist() }
 }
 async function search() {
@@ -197,7 +220,7 @@ onMounted(async () => {
   window.addEventListener('keydown', keyboard)
 })
 onUnmounted(() => {
-  window.removeEventListener('keydown', keyboard); if (scrollTimer) clearTimeout(scrollTimer); persist()
+  window.removeEventListener('keydown', keyboard); persist()
 })
 </script>
 
@@ -215,6 +238,7 @@ onUnmounted(() => {
       <span class="grow"></span>
       <button @click="state.settings.theme=state.settings.theme==='dark'?'light':'dark'">主题</button>
       <button @click="persist" :disabled="!ready">保存</button>
+      <button @click="showAbout=true">关于</button>
     </header>
     <p v-if="fatal" class="banner error">{{fatal}}</p>
     <p v-else-if="!ready" class="banner">正在读取本地数据…</p>
@@ -240,8 +264,10 @@ onUnmounted(() => {
         </template>
         <template v-if="tab==='sources'">
           <div class="section-title">书源 {{enabledCount}}/{{state.sources.length}} <button :disabled="busy" @click="sourceInput?.click()">＋ JSON</button></div>
-          <p class="muted">仅执行基础 CSS / GET 规则，复杂脚本保留但不执行。</p>
-          <article v-for="s in state.sources" :key="s.id" class="source-row">
+          <p class="muted">支持声明式 CSS、XPath、JSONPath 及净化规则；不执行 JS。静态通过不代表实际站点可用。</p>
+          <input v-model="sourceFilter" aria-label="筛选书源" placeholder="筛选书源名称／分组" style="width:100%">
+          <div v-if="sourceTotalPages>1" class="section-title"><button :disabled="sourcePage<=1" @click="sourcePage--">上一页</button><small>{{sourcePage}} / {{sourceTotalPages}}</small><button :disabled="sourcePage>=sourceTotalPages" @click="sourcePage++">下一页</button></div>
+          <article v-for="s in visibleSources" :key="s.id" class="source-row">
             <div><label><input type="checkbox" v-model="s.enabled" :disabled="!!s.problems.length"> {{s.name}}</label><button @click="deleteSource(s)">×</button></div>
             <small>{{s.group}} · {{s.origin}}</small>
             <details v-if="s.problems.length"><summary>规则不兼容（{{s.problems.length}}）</summary><ul><li v-for="p in s.problems" :key="p">{{p}}</li></ul></details>
@@ -272,6 +298,14 @@ onUnmounted(() => {
       </section>
     </div>
     <footer class="status"><span v-if="savingError" class="error">{{savingError}}</span><span v-else>{{status || 'Alt+← / → 切换章节 · Esc 恢复工作台'}}</span><span class="grow"></span><span v-if="book && screen==='reader'">{{progress}}% · {{chapterIndex+1}}/{{book.chapters.length}}</span></footer>
+    <div v-if="showAbout" class="about-overlay" @click.self="showAbout=false">
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.0 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+        <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
+        <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
+        <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>
+        <details v-for="(content,path) in licenseTexts" :key="path"><summary>{{path.split('/').pop()}}</summary><pre>{{content}}</pre></details>
+      </section>
+    </div>
     <input ref="fileInput" type="file" accept=".txt,text/plain" multiple hidden @change="addTxt">
     <input ref="sourceInput" type="file" accept=".json,application/json" multiple hidden @change="addSources">
   </main>

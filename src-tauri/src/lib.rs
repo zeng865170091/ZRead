@@ -81,8 +81,8 @@ async fn fetch_html(origin: String, url: String) -> Result<String,String> {
     if !response.status().is_success() {return Err(format!("HTTP {}（暂不支持重定向或登录）",response.status()));}
     let content_type = response.headers().get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
-    if !content_type.is_empty() && !content_type.to_ascii_lowercase().starts_with("text/") && !content_type.starts_with("application/xhtml") {
-        return Err("基础版只支持 HTML/文本响应".into());
+    if !content_type.is_empty() && !content_type.to_ascii_lowercase().starts_with("text/") && !content_type.to_ascii_lowercase().starts_with("application/xhtml") && !content_type.to_ascii_lowercase().starts_with("application/json") {
+        return Err("仅支持 HTML/JSON/文本响应".into());
     }
     if response.content_length().is_some_and(|len|len > MAX_HTML as u64) { return Err("响应超过 2 MiB".into()); }
     let mut bytes = Vec::new();

@@ -19,3 +19,5 @@ button.primary{background:var(--accent);color:white}button.primary:hover:not(:di
 .shelf-progress{display:grid;gap:5px;flex:none;min-width:76px;justify-items:end}.shelf-progress progress{width:90px;height:7px;accent-color:var(--accent)}.shelf-arrow{font-size:20px;color:var(--muted)}
 .shelf-remove{margin-right:6px;color:var(--muted);font-size:18px}.shelf-empty{text-align:center;margin:24px 0;padding:28px 16px;background:var(--panel);border:1px dashed var(--border);border-radius:5px}.shelf-empty p{margin:10px 0}
 @media(max-width:580px){.shelf{padding:16px 12px}.book-symbol,.shelf-arrow{display:none}.shelf-book-main{gap:8px}.shelf-progress{min-width:42px}.shelf-progress progress{width:48px}.shelf-current{max-width:100%}}
+.about-overlay{position:fixed;inset:0;background:#0009;display:grid;place-items:center;padding:20px;z-index:10}
+.about-panel{background:var(--panel);border:1px solid var(--border);border-radius:5px;width:min(680px,100%);max-height:85vh;overflow:auto;padding:16px}.about-panel details{margin:12px 0}.about-panel pre{white-space:pre-wrap;word-break:break-word;font-size:11px;color:var(--muted)}
