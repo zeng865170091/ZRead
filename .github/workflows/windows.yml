@@ -11,6 +11,8 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 35
+    env:
+      ZREAD_UPDATE_PUBLIC_KEY: ${{ vars.ZREAD_UPDATE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

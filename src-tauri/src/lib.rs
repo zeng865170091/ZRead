@@ -2,6 +2,7 @@ use std::{net::{IpAddr, Ipv4Addr, SocketAddr}, time::Duration};
 use tauri::Manager;
 use rusqlite::{params, Connection, OptionalExtension};
 use url::Url;
+pub mod updater;
 
 const MAX_STATE: usize = 192 * 1024 * 1024;
 const MAX_HTML: usize = 2 * 1024 * 1024;
@@ -348,7 +349,7 @@ async fn fetch_html(origin: String, url: String, request:Option<serde_json::Valu
     Ok(text.into_owned())
 }
 pub fn run() {
-    tauri::Builder::default().invoke_handler(tauri::generate_handler![load_state,save_state,save_reading_progress,load_chapter_body,fetch_html])
+    tauri::Builder::default().invoke_handler(tauri::generate_handler![load_state,save_state,save_reading_progress,load_chapter_body,fetch_html,updater::check_update,updater::apply_update])
         .run(tauri::generate_context!()).expect("ZRead 启动失败");
 }
 

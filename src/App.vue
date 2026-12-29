@@ -6,6 +6,7 @@ import gplLicense from '../LICENSE?raw'
 import thirdParty from '../THIRD_PARTY_NOTICES.md?raw'
 const licenseTexts=import.meta.glob('../LICENSES/*.txt',{eager:true,query:'?raw',import:'default'}) as Record<string,string>
 const showAbout=ref(false),showSettings=ref(false),showBackup=ref(false)
+const updateInfo=ref<UpdateStatus>(),updateBusy=ref(false),updateMessage=ref('')
 const backupInput=ref<HTMLInputElement>(),backupPreview=ref<State>(),backupStatus=ref(''),backupBusy=ref(false)
 import { importTxt } from './local'
 import {importEpub} from './epub'
@@ -21,6 +22,7 @@ import {makeHistory,addHistory,canOpenHistory,updateHistory,captureTextOffset,sc
 import {createBackup,sourceExport} from './backup'
 import {readBackupFile,downloadLocalJson} from './backupFile'
 import {bodySize,hasBody} from './bodyStore'
+import {checkUpdate,applyUpdate,type UpdateStatus} from './updater'
 import {CHAPTER_PAGE_SIZE,filteredChapters,pageCount,pageItems,pageForIndex,clampSidebar} from './workbench'
 import { matchesKnownBook, refreshDirectory, switchBookSource, cacheTargets, clearOnlineCache } from './bookMaintenance'
 import {makeBookmark,searchCachedText,type TextMatch} from './libraryTools'
@@ -159,7 +161,7 @@ function scheduleFullSave(){
   saveTimer=setTimeout(persist,800)
 }
 function queueReading(b:Book){
-  if(!ready.value||book.value!==b||backupBusy.value)return
+  if(!ready.value||book.value!==b||backupBusy.value||updateBusy.value)return
   // Reinsert to keep last-active ordering across rapid book switches.
   pendingReadings.delete(b.id);pendingReadings.set(b.id,readingProgress(b))
   if(!progressTimer)progressTimer=setTimeout(()=>{progressTimer=undefined;if(!writing)void drainWrites()},400)
@@ -386,7 +388,7 @@ function move(delta: number) {
   if (b && next) void chooseBook(b, next.id, false)
 }
 function onScroll() {
-  if (backupBusy.value || restoring || loadingChapter.value || !reader.value || !book.value || chapterError.value) return
+  if (backupBusy.value || updateBusy.value || restoring || loadingChapter.value || !reader.value || !book.value || chapterError.value) return
   const target=reader.value,b=book.value
   const position=locateReadingPosition(readMetrics(),target.scrollTop+8)
   if(position){
@@ -508,6 +510,28 @@ function togglePureScript(source:Source){
   persist()
 }
 
+
+async function inspectUpdate(){
+  if(updateBusy.value)return
+  updateBusy.value=true;updateInfo.value=undefined;updateMessage.value='正在检查签名发布…'
+  try{updateInfo.value=await checkUpdate();updateMessage.value=updateInfo.value.message}
+  catch(e){updateMessage.value='更新检查失败：'+String(e instanceof Error?e.message:e)}
+  finally{updateBusy.value=false}
+}
+async function installUpdate(){
+  const info=updateInfo.value
+  if(!info||info.status!=='available'||updateBusy.value||editorBusy()||loadingChapter.value||paging.value||pendingChapterLoads.size)return
+  if(!window.confirm('更新到 '+info.version+'？将先完整保存阅读数据，下载并验签，退出并替换当前 zread.exe。建议先导出本地备份。旧 EXE 将保留在更新目录内。'))return
+  stopAutoScroll();updateBusy.value=true;updateMessage.value='正在保存当前数据…'
+  try{
+    finishHistory();persist()
+    for(let i=0;writing&&i<150;i++)await new Promise(resolve=>setTimeout(resolve,100))
+    if(writing||snapshotFailed||savingError.value)throw new Error('当前数据未安全保存，已取消更新')
+    updateMessage.value='正在下载并复核签名；完成后将重启程序。'
+    await applyUpdate(info)
+  }catch(e){updateMessage.value='更新未完成：'+String(e instanceof Error?e.message:e)}
+  finally{updateBusy.value=false}
+}
 function openBackup(){
   if(editorBusy()||loadingChapter.value||paging.value)return
   stopAutoScroll();backupStatus.value='';backupPreview.value=undefined;showBackup.value=true
@@ -836,6 +860,7 @@ function pageScroll(direction:1|-1){
 function keyboard(e: KeyboardEvent) {
   const t = e.target as HTMLElement | null
   if(screen.value!=='reader')return
+  if(showAbout.value){if(e.key==='Escape'&&!updateBusy.value)showAbout.value=false;return}
   if(showBackup.value){if(e.key==='Escape'&&!backupBusy.value)showBackup.value=false;return}
   if(e.key==='Escape'&&editingSource.value){e.preventDefault();editingSource.value=false;return}
   if(e.key==='Escape'&&showSettings.value){e.preventDefault();showSettings.value=false;return}
@@ -877,7 +902,7 @@ onUnmounted(() => {
       <button @click="stopAutoScroll();showSettings=true">阅读设置</button>
       <button @click="persist" :disabled="!ready">保存</button>
       <button :disabled="!ready||editorBusy()||loadingChapter||paging" @click="openBackup">备份</button>
-      <button @click="showAbout=true">关于</button>
+      <button @click="stopAutoScroll();showAbout=true">关于</button>
     </header>
     <p v-if="fatal" class="banner error">{{fatal}}</p>
     <p v-else-if="!ready" class="banner">正在读取本地数据…</p>
@@ -1052,9 +1077,12 @@ onUnmounted(() => {
         <button @click="changeSettings({fontSize:17,lineHeight:1.8,readerWidth:840,font:'mono',theme:'dark',shortcuts:true,autoScrollSpeed:45,sidebarWidth:280})">恢复默认排版</button>
       </section>
     </div>
-    <div v-if="showAbout"  class="about-overlay" @click.self="showAbout=false">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.4 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+    <div v-if="showAbout" class="about-overlay" @click.self="!updateBusy&&(showAbout=false)">
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.5 · GPL-3.0 <button :disabled="updateBusy" @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
+        <div class="section-title">免安装在线更新</div>
+        <div class="source-tools"><button :disabled="updateBusy" @click="inspectUpdate">检查更新</button><button v-if="updateInfo?.status==='available'" :disabled="updateBusy||editorBusy()" @click="installUpdate">下载并更新 {{updateInfo.version}}</button></div>
+        <p class="muted">{{updateMessage}} <template v-if="updateInfo?.status==='available'">· {{Math.round((updateInfo.size||0)/1024/1024*10)/10}} MiB</template></p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>
         <details v-for="(content,path) in licenseTexts" :key="path"><summary>{{path.split('/').pop()}}</summary><pre>{{content}}</pre></details>
