@@ -6,29 +6,111 @@ use url::Url;
 const MAX_STATE: usize = 128 * 1024 * 1024;
 const MAX_HTML: usize = 2 * 1024 * 1024;
 const MAX_REQUEST_BODY: usize = 64 * 1024;
+const MAX_READING_ROWS: i64 = 10000;
+fn initialize_database(conn: &Connection) -> Result<(),String> {
+    conn.execute_batch("
+        CREATE TABLE IF NOT EXISTS app_state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS app_reading (book_id TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS app_reading_active (id INTEGER PRIMARY KEY CHECK(id=1), book_id TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS app_state_overlay_update AFTER UPDATE ON app_state BEGIN
+            DELETE FROM app_reading; DELETE FROM app_reading_active;
+        END;
+        CREATE TRIGGER IF NOT EXISTS app_state_overlay_insert AFTER INSERT ON app_state BEGIN
+            DELETE FROM app_reading; DELETE FROM app_reading_active;
+        END;
+    ").map_err(|e|e.to_string())?;
+    Ok(())
+}
 fn database(app: &tauri::AppHandle) -> Result<Connection, String> {
     let path = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
     let conn = Connection::open(path.join("zread.sqlite3")).map_err(|e| e.to_string())?;
     conn.busy_timeout(Duration::from_secs(3)).map_err(|e| e.to_string())?;
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS app_state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);").map_err(|e| e.to_string())?;
+    initialize_database(&conn)?;
     Ok(conn)
 }
-#[tauri::command]
-fn load_state(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    let conn = database(&app)?;
-    conn.query_row("SELECT value FROM app_state WHERE id=1", [], |row| row.get(0)).optional().map_err(|e| e.to_string())
+fn validate_reading(value:&serde_json::Value)->Result<&str,String>{
+    let obj=value.as_object().ok_or("进度格式无效")?;
+    if obj.keys().any(|k| !matches!(k.as_str(),"bookId"|"position"|"lastReadAt")){return Err("进度包含未知字段".into());}
+    let book_id=value["bookId"].as_str().filter(|x|!x.is_empty()&&x.len()<=128).ok_or("书籍标识无效")?;
+    let pos=value["position"].as_object().ok_or("阅读位置无效")?;
+    if pos.keys().any(|k|!matches!(k.as_str(),"chapterId"|"ratio"|"anchor")){return Err("阅读位置包含未知字段".into());}
+    if value["position"]["chapterId"].as_str().filter(|x|!x.is_empty()&&x.len()<=16384).is_none(){return Err("章节标识无效".into());}
+    if !value["position"]["ratio"].as_f64().is_some_and(|x|x.is_finite()&&(0.0..=1.0).contains(&x)){return Err("阅读比例无效".into());}
+    if let Some(anchor)=pos.get("anchor"){if anchor.as_str()!=Some("section"){return Err("阅读锚点无效".into());}}
+    if let Some(last)=obj.get("lastReadAt"){if !last.as_u64().is_some_and(|x|x<=9_007_199_254_740_991){return Err("阅读时间无效".into());}}
+    Ok(book_id)
+}
+fn save_reading(conn:&mut Connection,value:serde_json::Value)->Result<(),String>{
+    let book_id=validate_reading(&value)?;
+    let tx=conn.transaction().map_err(|e|e.to_string())?;
+    let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM app_state WHERE id=1)",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+    if !exists{return Ok(());} // A snapshot must be saved before its overlay.
+    let count:i64=tx.query_row("SELECT count(*) FROM app_reading",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+    if count>=MAX_READING_ROWS{
+        let old:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM app_reading WHERE book_id=?1)",params![book_id],|row|row.get(0)).map_err(|e|e.to_string())?;
+        if !old{return Err("阅读进度记录数量超过上限，请完整保存一次".into());}
+    }
+    tx.execute("INSERT INTO app_reading(book_id,value) VALUES(?1,?2) ON CONFLICT(book_id) DO UPDATE SET value=excluded.value",params![book_id,value.to_string()]).map_err(|e|e.to_string())?;
+    tx.execute("INSERT INTO app_reading_active(id,book_id) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET book_id=excluded.book_id",params![book_id]).map_err(|e|e.to_string())?;
+    tx.commit().map_err(|e|e.to_string())
+}
+fn load_merged_state(conn:&mut Connection)->Result<Option<String>,String>{
+    let tx=conn.transaction().map_err(|e|e.to_string())?;
+    let raw:Option<String>=tx.query_row("SELECT value FROM app_state WHERE id=1",[],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
+    let Some(raw)=raw else{return Ok(None)};
+    let active:Option<String>=tx.query_row("SELECT book_id FROM app_reading_active WHERE id=1",[],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
+    if active.is_none(){return Ok(Some(raw))}
+    let mut rows=std::collections::HashMap::<String,serde_json::Value>::new();
+    {
+        let mut stmt=tx.prepare("SELECT book_id,value FROM app_reading").map_err(|e|e.to_string())?;
+        let data=stmt.query_map([],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).map_err(|e|e.to_string())?;
+        for row in data{
+            let (id,value)=row.map_err(|e|e.to_string())?;
+            if let Ok(value)=serde_json::from_str::<serde_json::Value>(&value){
+                if validate_reading(&value).ok()==Some(id.as_str()){rows.insert(id,value);}
+            }
+        }
+    }
+    let mut state:serde_json::Value=serde_json::from_str(&raw).map_err(|e|e.to_string())?;
+    let mut valid_active=false;
+    if let Some(books)=state["books"].as_array_mut(){
+        for book in books{
+            let Some(id)=book["id"].as_str() else{continue};
+            if active.as_deref()==Some(id){valid_active=true}
+            let Some(value)=rows.get(id) else{continue};
+            let chapter_id=value["position"]["chapterId"].as_str().unwrap_or("");
+            let valid=book["chapters"].as_array().is_some_and(|chapters|chapters.iter().any(|c|c["id"].as_str()==Some(chapter_id)));
+            if valid{
+                book["position"]=value["position"].clone();
+                if let Some(time)=value.get("lastReadAt"){book["lastReadAt"]=time.clone();}
+            }
+        }
+    }
+    if valid_active{state["activeBookId"]=serde_json::Value::String(active.unwrap());}
+    let merged=state.to_string();
+    Ok(Some(merged))
+}
+fn write_snapshot(conn:&Connection,value:&str)->Result<(),String>{
+    if value.len()>MAX_STATE{return Err("本地数据库快照超过 128 MiB，请清理缓存或书籍".into());}
+    let parsed:serde_json::Value=serde_json::from_str(value).map_err(|e|e.to_string())?;
+    if parsed["version"]!=1||!parsed["books"].is_array()||!parsed["sources"].is_array(){return Err("数据结构不正确".into());}
+    // The SQLite trigger clears old overlays in the same transaction as the
+    // baseline update, including a write from an older ZRead executable.
+    conn.execute("INSERT INTO app_state(id,value) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET value=excluded.value",params![value]).map_err(|e|e.to_string())?;
+    Ok(())
 }
 #[tauri::command]
-fn save_state(app: tauri::AppHandle, value: String) -> Result<(), String> {
-    if value.len() > MAX_STATE {return Err("本地数据库快照超过 128 MiB，请清理缓存或书籍".into());}
-    let parsed: serde_json::Value = serde_json::from_str(&value).map_err(|e| e.to_string())?;
-    if parsed["version"] != 1 || !parsed["books"].is_array() || !parsed["sources"].is_array() {
-        return Err("数据结构不正确".into());
-    }
-    let conn = database(&app)?;
-    conn.execute("INSERT INTO app_state(id,value) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET value=excluded.value", params![value]).map_err(|e| e.to_string())?;
-    Ok(())
+fn load_state(app:tauri::AppHandle)->Result<Option<String>,String>{
+    load_merged_state(&mut database(&app)?)
+}
+#[tauri::command]
+fn save_state(app:tauri::AppHandle,value:String)->Result<(),String>{
+    write_snapshot(&database(&app)?,&value)
+}
+#[tauri::command]
+fn save_reading_progress(app:tauri::AppHandle,value:serde_json::Value)->Result<(),String>{
+    save_reading(&mut database(&app)?,value)
 }
 fn public_v4(ip: Ipv4Addr) -> bool {
     let [a,b,c,_] = ip.octets();
@@ -175,13 +257,39 @@ async fn fetch_html(origin: String, url: String, request:Option<serde_json::Valu
     Ok(text.into_owned())
 }
 pub fn run() {
-    tauri::Builder::default().invoke_handler(tauri::generate_handler![load_state,save_state,fetch_html])
+    tauri::Builder::default().invoke_handler(tauri::generate_handler![load_state,save_state,save_reading_progress,fetch_html])
         .run(tauri::generate_context!()).expect("ZRead 启动失败");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn legacy_snapshot_overlay_and_atomic_clear(){
+        use serde_json::json;
+        let mut conn=Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE app_state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);").unwrap();
+        let old=json!({"version":1,"books":[{"id":"a","chapters":[{"id":"one","text":"one"},{"id":"two","text":"two"}],"position":{"chapterId":"one","ratio":0}},{"id":"b","chapters":[{"id":"x"}],"position":{"chapterId":"x","ratio":0}}],"sources":[],"activeBookId":"a"});
+        conn.execute("INSERT INTO app_state(id,value) VALUES(1,?1)",params![old.to_string()]).unwrap();
+        initialize_database(&conn).unwrap();
+        save_reading(&mut conn,json!({"bookId":"a","position":{"chapterId":"two","ratio":0.8,"anchor":"section"},"lastReadAt":100})).unwrap();
+        save_reading(&mut conn,json!({"bookId":"b","position":{"chapterId":"x","ratio":0.3}})).unwrap();
+        let first:serde_json::Value=serde_json::from_str(&load_merged_state(&mut conn).unwrap().unwrap()).unwrap();
+        assert_eq!(first["books"][0]["position"]["chapterId"],"two");
+        assert_eq!(first["books"][0]["chapters"][0]["text"],"one");
+        assert_eq!(first["activeBookId"],"b");
+        assert_eq!(first["books"][1]["position"]["ratio"],0.3);
+        let raw:String=conn.query_row("SELECT value FROM app_state WHERE id=1",[],|r|r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap(),old);
+        // Full snapshot replacing a source clears even same-book stale overlays.
+        write_snapshot(&conn,&old.to_string()).unwrap();
+        let count:i64=conn.query_row("SELECT count(*) FROM app_reading",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,0);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&load_merged_state(&mut conn).unwrap().unwrap()).unwrap(),old);
+        assert!(save_reading(&mut conn,json!({"bookId":"a","position":{"chapterId":"one","ratio":3}})).is_err());
+        save_reading(&mut conn,json!({"bookId":"a","position":{"chapterId":"removed","ratio":0.1}})).unwrap();
+        let restored:serde_json::Value=serde_json::from_str(&load_merged_state(&mut conn).unwrap().unwrap()).unwrap();
+        assert_eq!(restored["books"][0]["position"]["chapterId"],"one");
+    }
     #[test] fn denies_local_private_reserved_ipv4() {
         for address in ["127.0.0.1","10.1.1.1","192.168.0.1","169.254.169.254","100.64.0.1","0.0.0.0","192.0.2.1","224.0.0.1"] {
             assert!(!public_v4(address.parse().unwrap()),"{address}");

@@ -13,7 +13,8 @@ import {importSourceFile} from './sourceImport'
 import {ensureSnapshotCapacity} from './importLimits'
 import {MAX_READER_WINDOW,extendReaderWindow,locateReadingPosition} from './continuous'
 import {ALL_GROUPS,groupOptions,filterSources,scopedSearchSources,groupSearchResults,type SourceState} from './sourceManagement'
-import { loadState, saveState, fetchHtml } from './storage'
+import { loadState, saveState, saveReadingProgress, fetchHtml } from './storage'
+import {readingProgress,type ReadingProgress} from './readingProgress'
 import { matchesKnownBook, refreshDirectory, switchBookSource, cacheTargets, clearOnlineCache } from './bookMaintenance'
 import {makeBookmark,searchCachedText,type TextMatch} from './libraryTools'
 import {normalizeReaderSettings,fontCss,type ReaderSettings} from './readerSettings'
@@ -50,7 +51,9 @@ const renderIndices=ref<number[]>([]),paging=ref(false),pagingError=ref(''),pagi
 const pendingChapterLoads=new Map<string,Promise<void>>()
 let selectionGeneration = 0, searchGeneration = 0
 let saveTimer: ReturnType<typeof setTimeout> | undefined, restoring = false
-let pendingSnapshot:string|undefined,writing=false
+let pendingSnapshot:string|undefined,writing=false,progressTimer:ReturnType<typeof setTimeout>|undefined
+const pendingReadings=new Map<string,ReadingProgress>()
+let snapshotFailed=false
 const book = computed(() => state.value.books.find(b => b.id === state.value.activeBookId))
 const chapterIndex = computed(() => book.value?.chapters.findIndex(c => c.id === book.value?.position.chapterId) ?? -1)
 const chapter = computed(() => book.value?.chapters[chapterIndex.value])
@@ -68,30 +71,49 @@ const progress = computed(() => book.value ? bookProgress(book.value) : 0)
 const enabledCount = computed(() => state.value.sources.filter(s => s.enabled && !s.problems.length).length)
 function persist() {
   if (!ready.value) return
-  if (saveTimer) clearTimeout(saveTimer)
-  saveTimer = undefined
-  // One active write and one latest queued snapshot, instead of accumulating
-  // one large SQLite payload for every scroll event.
-  try {pendingSnapshot=JSON.stringify(state.value)}
+  if(saveTimer)clearTimeout(saveTimer)
+  if(progressTimer)clearTimeout(progressTimer)
+  saveTimer=undefined;progressTimer=undefined
+  // Snapshot captures all pending reading positions. The storage transaction
+  // atomically clears older overlays, so the queue never applies stale data
+  // to a replaced or deleted book.
+  try{pendingSnapshot=JSON.stringify(state.value);pendingReadings.clear()}
   catch(e){savingError.value='保存失败：'+String(e);return}
+  if(!writing)void drainWrites()
+}
+function scheduleFullSave(){
+  if(!ready.value||saveTimer)return
+  saveTimer=setTimeout(persist,800)
+}
+function queueReading(b:Book){
+  if(!ready.value||book.value!==b)return
+  // Reinsert to keep last-active ordering across rapid book switches.
+  pendingReadings.delete(b.id);pendingReadings.set(b.id,readingProgress(b))
+  if(!progressTimer)progressTimer=setTimeout(()=>{progressTimer=undefined;if(!writing)void drainWrites()},400)
+}
+function flushReading(){
+  if(progressTimer)clearTimeout(progressTimer)
+  progressTimer=undefined
   if(!writing)void drainWrites()
 }
 async function drainWrites(){
   writing=true
   try{
-    while(pendingSnapshot!==undefined){
-      const snapshot=pendingSnapshot;pendingSnapshot=undefined
-      try{await saveState(snapshot);savingError.value=''}
-      catch(e){savingError.value='保存失败：'+String(e)}
+    while(pendingSnapshot!==undefined||(!progressTimer&&pendingReadings.size)){
+      if(pendingSnapshot!==undefined){
+        const snapshot=pendingSnapshot;pendingSnapshot=undefined
+        try{await saveState(snapshot);snapshotFailed=false;savingError.value=''}
+        catch(e){snapshotFailed=true;savingError.value='保存失败：'+String(e)}
+      }else{
+        const items=[...pendingReadings.values()];pendingReadings.clear()
+        for(const value of items){
+          try{await saveReadingProgress(value);if(!snapshotFailed)savingError.value=''}
+          catch(e){savingError.value='进度保存失败：'+String(e)}
+        }
+      }
     }
   }finally{writing=false}
 }
-function scheduleSave() {
-  if (!ready.value) return
-  if (saveTimer) clearTimeout(saveTimer)
-  saveTimer = setTimeout(persist, 800)
-}
-watch(state, scheduleSave, { deep: true })
 function message(e: unknown) { status.value = e instanceof Error ? e.message : String(e) }
 function currentSource(id?: string) { return state.value.sources.find(s => s.id === id) }
 function readMetrics(){
@@ -130,7 +152,7 @@ async function ensureChapterText(b:Book,index:number):Promise<void>{
     if(!state.value.books.includes(b)||!b.chapters.includes(c)||currentSource(b.sourceId)!==source)throw new Error('书籍或书源已变更，请重试')
     if(!content)throw new Error('未获取到正文')
     c.text=content
-    try{ensureSnapshotCapacity(state.value)}catch(e){delete c.text;throw e}
+    try{ensureSnapshotCapacity(state.value);scheduleFullSave()}catch(e){delete c.text;throw e}
   })()
   pendingChapterLoads.set(key,p)
   try{await p}finally{if(pendingChapterLoads.get(key)===p)pendingChapterLoads.delete(key)}
@@ -158,7 +180,6 @@ async function loadAdjacent(direction:1|-1,retry=false):Promise<boolean>{
     if(before&&after)target.scrollTop=scroll+after.top-before.top
     await afterFrame()
     if(generation===selectionGeneration)restoring=false
-    if(b.kind==='online')persist()
     return true
   }catch(e){
     if(generation===selectionGeneration)pagingError.value=(direction===1?'下一章':'上一章')+'未加载：'+String(e instanceof Error?e.message:e)
@@ -210,18 +231,17 @@ async function chooseBook(b: Book, id?: string, keep = true) {
   } catch (e) {
     if (generation === selectionGeneration) chapterError.value = String(e instanceof Error ? e.message : e)
   } finally {
-    if (generation === selectionGeneration) loadingChapter.value = false
-    persist()
+    if (generation === selectionGeneration){loadingChapter.value = false;queueReading(b)}
   }
 }
 function showShelf() {
   selectionGeneration++
   screen.value = 'shelf'; loadingChapter.value = false; chapterError.value = '';paging.value=false;pagingError.value='';renderIndices.value=[]
-  persist()
+  flushReading()
 }
 async function openWorkspace(nextTab: Tab) {
   const b = book.value
-  state.value.settings.layout = 'workbench'
+  if(state.value.settings.layout!=='workbench'){state.value.settings.layout = 'workbench';persist()}
   screen.value = 'reader'; tab.value = nextTab
   if (b) await chooseBook(b)
 }
@@ -242,6 +262,7 @@ function onScroll() {
     if(id){
       if(b.position.chapterId!==id)b.lastReadAt=Date.now()
       b.position={chapterId:id,ratio:position.ratio,anchor:'section'}
+      queueReading(b)
     }
   }
   if(!state.value.settings.continuous)return
@@ -259,7 +280,7 @@ async function toggleContinuous(){
   const b=book.value
   state.value.settings.continuous=!state.value.settings.continuous
   if(b)await chooseBook(b)
-  else persist()
+  persist()
 }
 async function addTxt(event: Event) {
   const input = event.target as HTMLInputElement
@@ -466,7 +487,7 @@ async function downloadCache(){
       if(!stillCurrent(b,g))break
       await ensureChapterText(b,i)
       if(!stillCurrent(b,g))break
-      cacheDone.value++;persist()
+      cacheDone.value++;scheduleFullSave()
     }
     if(stillCurrent(b,g))status.value='已缓存 '+cacheDone.value+' 章；可离线阅读'
   }catch(e){maintenanceFailure(g,e)}finally{finishMaintenance(g)}
@@ -584,9 +605,10 @@ onMounted(async () => {
   try { state.value = await loadState(); ready.value = true
   } catch (e) { fatal.value = '读取本地数据失败，已暂停写入以保护原数据：' + String(e) }
   window.addEventListener('keydown', keyboard)
+  window.addEventListener('pagehide',flushReading)
 })
 onUnmounted(() => {
-  window.removeEventListener('keydown', keyboard); persist()
+  window.removeEventListener('keydown', keyboard);window.removeEventListener('pagehide',flushReading);if(saveTimer)persist();else flushReading()
 })
 </script>
 
@@ -656,7 +678,7 @@ onUnmounted(() => {
           <input v-model="testKeyword" aria-label="单源测试关键词" placeholder="单源测试关键词" style="width:100%">
           <div v-if="sourceTotalPages>1" class="section-title"><button :disabled="sourcePage<=1" @click="sourcePage--">上一页</button><small>{{sourcePage}} / {{sourceTotalPages}}</small><button :disabled="sourcePage>=sourceTotalPages" @click="sourcePage++">下一页</button></div>
           <article v-for="s in visibleSources" :key="s.id" class="source-row">
-            <div><label><input type="checkbox" v-model="s.enabled" :disabled="!!s.problems.length||!!maintenance"> {{s.name}}</label><button @click="deleteSource(s)">×</button></div>
+            <div><label><input type="checkbox" v-model="s.enabled" @change="persist" :disabled="!!s.problems.length||!!maintenance"> {{s.name}}</label><button @click="deleteSource(s)">×</button></div>
             <small>{{s.group || '未分组'}} · {{s.origin}}</small>
             <div class="source-tools">
               <small v-if="s.health">最近搜索：{{s.health.outcome==='result'?'返回 '+s.health.count+' 条':s.health.outcome==='empty'?'无结果':'失败'}} · {{s.health.durationMs}}ms</small>
@@ -742,7 +764,7 @@ onUnmounted(() => {
       </section>
     </div>
     <div v-if="showAbout"  class="about-overlay" @click.self="showAbout=false">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.7 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.8 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>
