@@ -8,7 +8,7 @@ export function decodeTxt(buffer: ArrayBuffer): string {
   catch { return new TextDecoder('gb18030', { fatal: true }).decode(buffer) }
 }
 const heading = /^\s*(?:第[零〇一二三四五六七八九十百千万两\d]+[章节回卷部集篇](?:\s*[^\r\n]{0,60})?|(?:序章|楔子|尾声|后记|引子)(?:\s*[^\r\n]{0,35})?|chapter\s+\d+(?:\s*[^\r\n]{0,60})?)\s*$/i
-function splitLong(text: string, len = 12000): string[] {
+export function splitLong(text: string, len = 12000): string[] {
   const parts: string[] = []; let remaining = text
   while (remaining.length > len) {
     const last = remaining.lastIndexOf('\n', len)
@@ -39,6 +39,6 @@ export async function importTxt(file: File): Promise<Book> {
   assertFileSize(file.size,MAX_TXT_FILE_BYTES,'TXT 文件')
   const chapters = parseTxt(decodeTxt(await file.arrayBuffer()))
   if (!chapters.length) throw new Error('没有可阅读的正文')
-  return { id: crypto.randomUUID(), title: file.name.replace(/\.txt$/i, ''), author: '', kind: 'local', chapters,
+  return { id: crypto.randomUUID(), title: file.name.replace(/\.txt$/i, ''), author: '', kind: 'local', format:'txt', chapters,
     position: { chapterId: chapters[0]!.id, ratio: 0 } }
 }

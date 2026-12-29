@@ -20,7 +20,7 @@ const lastRead = (b: Book) => b.lastReadAt ? new Date(b.lastReadAt).toLocaleStri
     <div class="shelf-header">
       <div><h1>书架</h1><p class="muted">{{books.length}} 本书 · {{sourceCount}} 个书源</p></div>
       <div class="shelf-actions">
-        <button class="primary" :disabled="busy" @click="emit('import')">＋ 导入 TXT</button>
+        <button class="primary" :disabled="busy" @click="emit('import')">＋ 导入 TXT/EPUB</button>
         <button @click="emit('sources')">书源管理</button>
         <button @click="emit('search')">在线搜索</button>
       </div>
@@ -35,14 +35,14 @@ const lastRead = (b: Book) => b.lastReadAt ? new Date(b.lastReadAt).toLocaleStri
       <select v-model="sort" aria-label="书架排序"><option value="recent">最近阅读</option><option value="title">书名</option><option value="author">作者</option><option value="progress">阅读进度</option></select>
     </div></div>
     <div v-if="!books.length" class="shelf-empty">
-      <strong>书架还是空的</strong><p class="muted">导入本地 TXT，或从已配置的书源搜索书籍。</p>
+      <strong>书架还是空的</strong><p class="muted">导入本地 TXT/EPUB，或从已配置的书源搜索书籍。</p>
       <button class="primary" :disabled="busy" @click="emit('import')">导入第一本书</button>
     </div>
     <p v-else-if="!visible.length" class="shelf-empty muted">没有匹配的书籍。</p>
     <div v-else class="shelf-list">
       <article v-for="b in visible" :key="b.id" class="shelf-book">
         <button class="shelf-book-main" @click="emit('open',b)" :aria-label="'阅读 '+b.title">
-          <span class="book-symbol">{{b.kind==='local'?'TXT':'WEB'}}</span>
+          <span class="book-symbol">{{b.kind==='local'?(b.format==='epub'?'EPUB':'TXT'):'WEB'}}</span>
           <span class="shelf-book-info"><strong>{{b.title}}</strong><small>{{b.author || (b.kind==='local'?'本地书籍':'在线书籍')}} · {{b.chapters.length}} 个阅读段</small><small class="shelf-current">{{chapterTitle(b)}}<template v-if="lastRead(b)"> · {{lastRead(b)}}</template></small></span>
           <span class="shelf-progress"><progress :value="bookProgress(b)" max="100"></progress><small>{{bookProgress(b)}}%</small></span>
           <span class="shelf-arrow" aria-hidden="true">›</span>

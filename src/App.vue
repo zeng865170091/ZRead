@@ -7,6 +7,7 @@ import thirdParty from '../THIRD_PARTY_NOTICES.md?raw'
 const licenseTexts=import.meta.glob('../LICENSES/*.txt',{eager:true,query:'?raw',import:'default'}) as Record<string,string>
 const showAbout=ref(false)
 import { importTxt } from './local'
+import {importEpub} from './epub'
 import { searchSource, openOnlineBook, loadChapter } from './sources'
 import {importSourceFile} from './sourceImport'
 import {ensureSnapshotCapacity} from './importLimits'
@@ -266,7 +267,7 @@ async function addTxt(event: Event) {
   try {
     for (const file of files) {
       try {
-        const b = await importTxt(file)
+        const b = /\.epub$/i.test(file.name)?await importEpub(file):await importTxt(file)
         ensureSnapshotCapacity({...state.value,books:[...state.value.books,b]})
         state.value.books.push(b); added++
       } catch (e) { failures.push(file.name + ': ' + String(e instanceof Error ? e.message : e)) }
@@ -522,7 +523,7 @@ async function openTextMatch(match:TextMatch){
 
 function deleteBook(b: Book) {
   if(maintenance.value)return
-  if (!window.confirm('从 ZRead 书架移除《' + b.title + '》及本地缓存？原始 TXT 文件不受影响。')) return
+  if (!window.confirm('从 ZRead 书架移除《' + b.title + '》及本地缓存？原始 TXT/EPUB 文件不受影响。')) return
   const wasActive = state.value.activeBookId === b.id
   state.value.books = state.value.books.filter(x => x.id !== b.id)
   if (wasActive) {
@@ -589,8 +590,8 @@ onUnmounted(() => {
       </nav>
       <aside v-if="state.settings.layout==='workbench'" class="sidebar">
         <template v-if="tab==='library'">
-          <div class="section-title">书籍与章节 <button :disabled="busy" @click="fileInput?.click()">＋ TXT</button></div>
-          <div v-if="!state.books.length" class="muted">导入本地 TXT 或搜索在线书籍。</div>
+          <div class="section-title">书籍与章节 <button :disabled="busy" @click="fileInput?.click()">＋ TXT/EPUB</button></div>
+          <div v-if="!state.books.length" class="muted">导入本地 TXT/EPUB 或搜索在线书籍。</div>
           <div v-for="b in state.books" :key="b.id" class="book-row">
             <button class="book-name" :class="{selected:b.id===book?.id}" @click="chooseBook(b)">{{b.title}}<small>{{b.kind==='local'?'本地':'在线'}}</small></button>
             <button @click="deleteBook(b)" title="移除书籍">×</button>
@@ -690,20 +691,20 @@ onUnmounted(() => {
             <p v-if="paging" class="muted chapter-tail">正在预加载章节…</p>
             <p v-if="pagingError" class="error chapter-tail">{{pagingError}} <button @click="loadAdjacent(pagingDirection,true)">重试</button></p>
           </template>
-          <div v-else class="empty">导入一本书，开始阅读。<button @click="fileInput?.click()">导入 TXT</button><button @click="setLayout('workbench');tab='sources';sourceInput?.click()">导入书源</button></div>
+          <div v-else class="empty">导入一本书，开始阅读。<button @click="fileInput?.click()">导入 TXT/EPUB</button><button @click="setLayout('workbench');tab='sources';sourceInput?.click()">导入书源</button></div>
         </div>
       </section>
     </div>
     <footer class="status"><span v-if="savingError" class="error">{{savingError}}</span><span v-else>{{status || 'Alt+← / → 切换章节 · Esc 恢复工作台'}}</span><span class="grow"></span><span v-if="book && screen==='reader'">{{progress}}% · {{chapterIndex+1}}/{{book.chapters.length}}</span></footer>
     <div v-if="showAbout" class="about-overlay" @click.self="showAbout=false">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.5 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.6 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>
         <details v-for="(content,path) in licenseTexts" :key="path"><summary>{{path.split('/').pop()}}</summary><pre>{{content}}</pre></details>
       </section>
     </div>
-    <input ref="fileInput" type="file" accept=".txt,text/plain" multiple hidden @change="addTxt">
+    <input ref="fileInput" type="file" accept=".txt,.epub,text/plain,application/epub+zip" multiple hidden @change="addTxt">
     <input ref="sourceInput" type="file" accept=".json,application/json" multiple hidden @change="addSources">
   </main>
 </template>

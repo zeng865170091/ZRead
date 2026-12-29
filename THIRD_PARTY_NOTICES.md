@@ -35,3 +35,5 @@ and package-lock.json; each dependency retains its applicable license and
 copyright. Full corresponding source and build instructions are available
 in this public repository, https://github.com/zeng865170091/ZRead .
 The GitHub Actions artifact is associated with its exact source commit.
+
+- fflate 0.8.4 (MIT), bounded local EPUB ZIP extraction; see LICENSES/fflate-MIT.txt.
