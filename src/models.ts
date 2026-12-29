@@ -1,7 +1,8 @@
 export interface Chapter { id: string; title: string; text?: string; url?: string }
+export interface Bookmark {id:string;label:string;position:Book['position'];createdAt:number}
 export interface Book {
   id: string; title: string; author: string; kind: 'local' | 'online';
-  sourceId?: string; url?: string; chapters: Chapter[]; lastReadAt?: number;
+  sourceId?: string; url?: string; chapters: Chapter[]; lastReadAt?: number; group?:string; bookmarks?:Bookmark[];
   position: { chapterId: string; ratio: number; anchor?: 'section' };
 }
 export interface SourceHealth {checkedAt:number;durationMs:number;outcome:'result'|'empty'|'error';count:number;message?:string}

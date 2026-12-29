@@ -26,9 +26,17 @@ export function switchBookSource(old:Book,next:Book):Book{
   const matches=next.chapters.filter(c=>normalized(c.title)===normalized(current.title))
   const originals=old.chapters.filter(c=>normalized(c.title)===normalized(current.title))
   if(!normalized(current.title)||matches.length!==1||originals.length!==1)throw new Error('当前章节名称在新旧目录中无法唯一匹配，保留原书')
+  const bookmarks=old.bookmarks?.map(mark=>{
+    const prev=old.chapters.find(c=>c.id===mark.position.chapterId)
+    if(!prev)throw new Error('原书书签无法定位，保留原书')
+    const name=normalized(prev.title)
+    const from=old.chapters.filter(c=>normalized(c.title)===name),to=next.chapters.filter(c=>normalized(c.title)===name)
+    if(!name||from.length!==1||to.length!==1)throw new Error('部分书签章节无法唯一匹配，保留原书')
+    return {...mark,position:{chapterId:to[0]!.id,ratio:0,anchor:'section' as const}}
+  })
   // The new edition may have different paragraph lengths. Start from the
   // matched chapter beginning, and do not copy the old source's cached text.
-  return {...next,id:old.id,lastReadAt:old.lastReadAt,chapters:next.chapters.map(c=>({...c,text:undefined})),
+  return {...next,id:old.id,lastReadAt:old.lastReadAt,group:old.group,bookmarks,chapters:next.chapters.map(c=>({...c,text:undefined})),
     position:{chapterId:matches[0]!.id,ratio:0,anchor:'section'}}
 }
 export function cacheTargets(book:Book,limit:number):number[]{

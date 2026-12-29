@@ -25,3 +25,6 @@ button.primary{background:var(--accent);color:white}button.primary:hover:not(:di
 .source-tools{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin:5px 0}.source-tools select{min-width:0;max-width:100%;flex:1;color:var(--fg);background:var(--bg);border:1px solid var(--border);padding:4px;border-radius:2px}.source-tools button{border:1px solid var(--border);padding:3px 5px}.source-tools small{overflow-wrap:anywhere;flex:1}
 .book-tools {display:grid;gap:6px;padding:8px 0;border-bottom:1px solid var(--border)}
 .book-tools p{margin:4px 0;overflow-wrap:anywhere}
+.shelf-group{width:100px;min-width:64px;margin-right:6px}
+.match-snippet{display:block;text-align:left;white-space:normal;width:100%;overflow-wrap:anywhere}
+@media(max-width:650px){.shelf-group{width:72px}.shelf-list-heading{align-items:flex-start;flex-direction:column}}

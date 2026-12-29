@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { initialState, bookProgress, type Book, type SearchResult, type Source, type Layout } from './models'
+import { initialState, bookProgress, type Book, type SearchResult, type Source, type Layout, type Bookmark } from './models'
 import BookShelf from './BookShelf.vue'
 import gplLicense from '../LICENSE?raw'
 import thirdParty from '../THIRD_PARTY_NOTICES.md?raw'
@@ -14,10 +14,11 @@ import {MAX_READER_WINDOW,extendReaderWindow,locateReadingPosition} from './cont
 import {ALL_GROUPS,groupOptions,filterSources,scopedSearchSources,groupSearchResults,type SourceState} from './sourceManagement'
 import { loadState, saveState, fetchHtml } from './storage'
 import { matchesKnownBook, refreshDirectory, switchBookSource, cacheTargets, clearOnlineCache } from './bookMaintenance'
+import {makeBookmark,searchCachedText,type TextMatch} from './libraryTools'
 
 const state = ref(initialState())
 const ready = ref(false), fatal = ref(''), status = ref(''), savingError = ref('')
-type Tab = 'library'|'sources'|'search'
+type Tab = 'library'|'sources'|'search'|'find'
 const tab = ref<Tab>('library')
 const sourceFilter = ref(''), sourcePage=ref(1),sourceGroup=ref(ALL_GROUPS),sourceState=ref<SourceState>('all')
 const groups=computed(()=>groupOptions(state.value.sources))
@@ -55,6 +56,9 @@ const visibleChapters=computed(()=>renderIndices.value.flatMap(index=>{
   const c=book.value?.chapters[index]
   return c?[{index,c}]:[]
 }))
+const bookmarkLabel=ref(''),textQuery=ref(''),textMatches=ref<TextMatch[]>([]),textSearching=ref(false),textFindStatus=ref(''),textFor=ref('')
+let textGeneration=0
+watch(()=>book.value?.id,()=>{textGeneration++;textSearching.value=false;textMatches.value=[];textFindStatus.value='';textFor.value=''})
 const cachedCount=computed(()=>book.value?.chapters.filter(c=>c.text!==undefined).length??0)
 const progress = computed(() => book.value ? bookProgress(book.value) : 0)
 const enabledCount = computed(() => state.value.sources.filter(s => s.enabled && !s.problems.length).length)
@@ -432,12 +436,12 @@ async function changeSource(result:SearchResult){
     const c=replacement.chapters[index]!
     c.text=await loadChapter(src,c,fetchHtml,replacement.chapters[index+1]?.url)
     if(!stillCurrent(b,g,src)||book.value!==b||b.position.chapterId!==current)return
-    if(!window.confirm('已匹配当前章节，换源后从该章开头阅读。旧源缓存将被清除，确定换源？'))return
+    if(!window.confirm('已匹配当前章节，换源后从该章开头阅读，书签也定位到匹配章节开头。旧源缓存将被清除，确定换源？'))return
     const duplicate=state.value.books.some(x=>x.id!==b.id&&x.sourceId===replacement.sourceId&&x.url===replacement.url)
     if(duplicate)throw new Error('书架已有这个来源的书籍，避免重复覆盖')
     ensureSnapshotCapacity({...state.value,books:state.value.books.map(x=>x===b?replacement:x)})
     const i=state.value.books.indexOf(b);state.value.books[i]=replacement
-    switchCandidates.value=[];switchFor.value=''
+    switchCandidates.value=[];switchFor.value='';textGeneration++;textMatches.value=[];textFor.value='';textSearching.value=false
     await chooseBook(state.value.books[i]!)
     status.value='换源成功，已匹配原章节；未混用旧正文'
   }catch(e){maintenanceFailure(g,e)}finally{finishMaintenance(g)}
@@ -463,6 +467,57 @@ function clearCache(){
   const keep=new Set(visibleChapters.value.map(x=>x.c.id));keep.add(b.position.chapterId)
   if(!window.confirm('清除该在线书籍的其他本地正文缓存？当前可见章节保留。'))return
   status.value='已清除 '+clearOnlineCache(b,keep)+' 章缓存';persist()
+}
+
+
+function setBookGroup(b:Book,value:string){
+  b.group=value.trim().slice(0,80);persist()
+}
+function addBookmark(){
+  const b=book.value;if(!b||loadingChapter.value||chapterError.value)return
+  try{
+    const mark=makeBookmark(b,bookmarkLabel.value)
+    const bookmarks=[...(b.bookmarks??[]),mark]
+    ensureSnapshotCapacity({...state.value,books:state.value.books.map(x=>x===b?{...b,bookmarks}:x)})
+    b.bookmarks=bookmarks;bookmarkLabel.value='';status.value='已添加书签';persist()
+  }catch(e){message(e)}
+}
+function removeBookmark(mark:Bookmark){
+  const b=book.value;if(!b)return
+  b.bookmarks=(b.bookmarks??[]).filter(m=>m.id!==mark.id);persist()
+}
+async function openBookmark(mark:Bookmark){
+  const b=book.value;if(!b||!b.chapters.some(c=>c.id===mark.position.chapterId))return
+  b.position={...mark.position}
+  await chooseBook(b,mark.position.chapterId)
+}
+async function findText(){
+  const b=book.value,q=textQuery.value.trim();if(!b||!q)return
+  const g=++textGeneration;textSearching.value=true;textMatches.value=[];textFor.value=b.id;textFindStatus.value='正在搜索正文…'
+  const active=()=>g===textGeneration&&book.value===b
+  try{
+    const result=await searchCachedText(b,q,active)
+    if(active()){textMatches.value=result.matches;textFindStatus.value=(result.limited?'显示前 ':'找到 ')+result.matches.length+' 处匹配 · 已检索 '+result.cached+'/'+b.chapters.length+' 章'}
+  }catch(e){if(active())textFindStatus.value=String(e)}
+  finally{if(active())textSearching.value=false}
+}
+function cancelText(){textGeneration++;textSearching.value=false;textFindStatus.value='已取消搜索'}
+async function openTextMatch(match:TextMatch){
+  const b=book.value;if(!b||b.id!==textFor.value)return
+  const c=b.chapters.find(c=>c.id===match.chapterId)
+  if(c?.text===undefined||c.text.slice(match.offset,match.offset+match.length)!==match.matched){textFindStatus.value='缓存已变化，请重新搜索';return}
+  await chooseBook(b,c.id,false)
+  if(book.value!==b||chapter.value?.id!==c.id||chapterError.value)return
+  await nextTick()
+  const target=reader.value,el=target?.querySelector<HTMLElement>('.reader-chapter[data-chapter-index="'+chapterIndex.value+'"] .text')
+  const node=el?.firstChild
+  if(!target||!node||node.nodeType!==Node.TEXT_NODE||match.offset+match.length>(node.textContent?.length??0))return
+  const range=document.createRange()
+  range.setStart(node,match.offset);range.setEnd(node,match.offset+match.length)
+  // Use DOM geometry rather than approximating by number of characters.
+  const rect=range.getBoundingClientRect()
+  target.scrollTop+=rect.top-target.getBoundingClientRect().top-14
+  onScroll()
 }
 
 function deleteBook(b: Book) {
@@ -524,12 +579,13 @@ onUnmounted(() => {
     <p v-else-if="!ready" class="banner">正在读取本地数据…</p>
     <BookShelf v-else-if="screen==='shelf'" :books="state.books" :active-book-id="state.activeBookId"
       :busy="busy" :source-count="state.sources.length" @open="openFromShelf" @remove="deleteBook"
-      @import="fileInput?.click()" @sources="openWorkspace('sources')" @search="openWorkspace('search')" />
+      @import="fileInput?.click()" @group="setBookGroup" @sources="openWorkspace('sources')" @search="openWorkspace('search')" />
     <div v-else class="workarea">
       <nav v-if="state.settings.layout==='workbench'" class="activity">
         <button @click="tab='library'" :class="{selected:tab==='library'}" title="书籍与章节">📚</button>
         <button @click="tab='sources'" :class="{selected:tab==='sources'}" title="书源">⌘</button>
         <button @click="tab='search'" :class="{selected:tab==='search'}" title="搜索">⌕</button>
+        <button @click="tab='find'" :class="{selected:tab==='find'}" title="书签与正文检索">☆</button>
       </nav>
       <aside v-if="state.settings.layout==='workbench'" class="sidebar">
         <template v-if="tab==='library'">
@@ -597,12 +653,29 @@ onUnmounted(() => {
           </article>
           <details v-if="errors.length"><summary>失败详情</summary><p v-for="(e,i) in errors.slice(0,100)" :key="i">{{e}}</p><small v-if="errors.length>100">其余 {{errors.length-100}} 个失败源详见书源管理。</small></details>
         </template>
+        <template v-if="tab==='find'">
+          <p v-if="!book" class="muted">先打开一本书。</p>
+          <template v-else>
+            <div class="section-title">书签（{{book.bookmarks?.length||0}}）</div>
+            <form class="search" @submit.prevent="addBookmark"><input v-model="bookmarkLabel" placeholder="书签名称（可选）" maxlength="80"><button :disabled="loadingChapter">添加</button></form>
+            <div v-for="mark in book.bookmarks" :key="mark.id" class="source-tools"><button @click="openBookmark(mark)">{{mark.label}}</button><button aria-label="删除书签" @click="removeBookmark(mark)">×</button></div>
+            <div class="section-title">正文检索</div>
+            <small>本地书搜索全部正文，在线书仅搜索已缓存章节，精确文字匹配。最多显示 200 处。</small>
+            <form class="search" @submit.prevent="findText"><input v-model="textQuery" aria-label="正文关键词" placeholder="查找正文" maxlength="100"><button :disabled="textSearching">查找</button></form>
+            <button v-if="textSearching" @click="cancelText">取消检索</button>
+            <p class="muted">{{textFindStatus}}</p>
+            <div v-for="match in textMatches" :key="match.chapterId+':'+match.offset" class="search-row">
+              <small>{{match.chapterTitle}}</small><button class="match-snippet" @click="openTextMatch(match)">{{match.snippet}}</button>
+            </div>
+          </template>
+        </template>
       </aside>
       <section class="editor">
         <div class="editor-toolbar">
           <button @click="move(-1)" :disabled="chapterIndex<=0">‹ 上一章</button>
           <span class="title">{{book?.title || '未打开书籍'}}<template v-if="chapter"> / {{chapter.title}}</template></span>
           <button @click="move(1)" :disabled="!book || chapterIndex>=book.chapters.length-1">下一章 ›</button>
+          <button v-if="state.settings.layout==='workbench'" :disabled="!book||loadingChapter" title="添加当前书签" @click="tab='find';addBookmark()">☆</button>
           <label v-if="state.settings.layout==='workbench'"><input type="checkbox" :checked="state.settings.continuous" @change="toggleContinuous"> 连续阅读</label>
           <label v-if="state.settings.layout==='workbench'">字号 <input type="number" min="12" max="36" v-model.number="state.settings.fontSize"></label>
         </div>
@@ -623,7 +696,7 @@ onUnmounted(() => {
     </div>
     <footer class="status"><span v-if="savingError" class="error">{{savingError}}</span><span v-else>{{status || 'Alt+← / → 切换章节 · Esc 恢复工作台'}}</span><span class="grow"></span><span v-if="book && screen==='reader'">{{progress}}% · {{chapterIndex+1}}/{{book.chapters.length}}</span></footer>
     <div v-if="showAbout" class="about-overlay" @click.self="showAbout=false">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.4 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.5 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>

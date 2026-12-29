@@ -1,15 +1,16 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { bookProgress, recentBooks, type Book } from './models'
 const props = defineProps<{ books: Book[]; activeBookId: string; busy: boolean; sourceCount: number }>()
-const emit = defineEmits<{ open: [book: Book]; remove: [book: Book]; import: []; sources: []; search: [] }>()
+import {filteredBooks,shelfGroups,type ShelfSort} from './libraryTools'
+const emit = defineEmits<{ open: [book: Book]; remove: [book: Book]; import: []; sources: []; search: []; group: [book:Book,value:string] }>()
 const filter = ref('')
 const ordered = computed(() => recentBooks(props.books, props.activeBookId))
 const recent = computed(() => ordered.value.find(b => b.lastReadAt || b.id === props.activeBookId))
-const visible = computed(() => {
-  const term = filter.value.trim().toLowerCase()
-  return ordered.value.filter(b => !term || (b.title + ' ' + b.author).toLowerCase().includes(term))
-})
+const group=ref<string|null>(null),sort=ref<ShelfSort>('recent')
+const groups=computed(()=>shelfGroups(props.books))
+watch(groups,list=>{if(group.value!==null&&group.value!==''&&!list.includes(group.value))group.value=null})
+const visible = computed(() => filteredBooks(props.books,props.activeBookId,filter.value,group.value,sort.value))
 const chapterTitle = (b: Book) => b.chapters.find(c => c.id === b.position.chapterId)?.title ?? '尚未阅读'
 const lastRead = (b: Book) => b.lastReadAt ? new Date(b.lastReadAt).toLocaleString('zh-CN', { year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit' }) : ''
 </script>
@@ -28,7 +29,11 @@ const lastRead = (b: Book) => b.lastReadAt ? new Date(b.lastReadAt).toLocaleStri
       <div><small>继续阅读</small><h2>{{recent.title}}</h2><p class="muted">{{chapterTitle(recent)}} · {{bookProgress(recent)}}%</p></div>
       <button class="primary" @click="emit('open',recent)">继续阅读 ›</button>
     </div>
-    <div class="shelf-list-heading"><h2>全部书籍</h2><input v-model="filter" aria-label="筛选书架" placeholder="筛选书名／作者"></div>
+    <div class="shelf-list-heading"><h2>全部书籍</h2><div class="source-tools">
+      <input v-model="filter" aria-label="筛选书架" placeholder="筛选书名／作者">
+      <select v-model="group" aria-label="书架分组"><option :value="null">全部分组</option><option value="">未分组</option><option v-for="g in groups" :key="g" :value="g">{{g}}</option></select>
+      <select v-model="sort" aria-label="书架排序"><option value="recent">最近阅读</option><option value="title">书名</option><option value="author">作者</option><option value="progress">阅读进度</option></select>
+    </div></div>
     <div v-if="!books.length" class="shelf-empty">
       <strong>书架还是空的</strong><p class="muted">导入本地 TXT，或从已配置的书源搜索书籍。</p>
       <button class="primary" :disabled="busy" @click="emit('import')">导入第一本书</button>
@@ -42,7 +47,8 @@ const lastRead = (b: Book) => b.lastReadAt ? new Date(b.lastReadAt).toLocaleStri
           <span class="shelf-progress"><progress :value="bookProgress(b)" max="100"></progress><small>{{bookProgress(b)}}%</small></span>
           <span class="shelf-arrow" aria-hidden="true">›</span>
         </button>
-        <button class="shelf-remove" :aria-label="'移除 '+b.title" title="移除书籍" @click="emit('remove',b)">×</button>
+        <input class="shelf-group" :value="b.group||''" :aria-label="'分组 '+b.title" maxlength="80" placeholder="未分组" @change="emit('group',b,($event.target as HTMLInputElement).value)">
+        <button class="shelf-remove"  :aria-label="'移除 '+b.title" title="移除书籍" @click="emit('remove',b)">×</button>
       </article>
     </div>
   </section>
