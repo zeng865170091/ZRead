@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { initialState, type Book, type SearchResult, type Source, type Layout } from './models'
+import { initialState, bookProgress, type Book, type SearchResult, type Source, type Layout } from './models'
+import BookShelf from './BookShelf.vue'
 import { importTxt } from './local'
 import { importSources, searchSource, openOnlineBook, loadChapter } from './sources'
 import { loadState, saveState, fetchHtml } from './storage'
 
 const state = ref(initialState())
 const ready = ref(false), fatal = ref(''), status = ref(''), savingError = ref('')
-const tab = ref<'library'|'sources'|'search'>('library')
+type Tab = 'library'|'sources'|'search'
+const tab = ref<Tab>('library')
+const screen = ref<'shelf'|'reader'>('shelf')
 const fileInput = ref<HTMLInputElement>(), sourceInput = ref<HTMLInputElement>(), reader = ref<HTMLElement>()
 const query = ref(''), results = ref<SearchResult[]>([]), searching = ref(false), errors = ref<string[]>([])
 const busy = ref(false), loadingChapter = ref(false), chapterError = ref('')
@@ -16,10 +19,7 @@ let saveTimer: ReturnType<typeof setTimeout> | undefined, writeQueue = Promise.r
 const book = computed(() => state.value.books.find(b => b.id === state.value.activeBookId))
 const chapterIndex = computed(() => book.value?.chapters.findIndex(c => c.id === book.value?.position.chapterId) ?? -1)
 const chapter = computed(() => book.value?.chapters[chapterIndex.value])
-const progress = computed(() => {
-  const b = book.value; if (!b?.chapters.length || chapterIndex.value < 0) return 0
-  return Math.min(100, Math.round((chapterIndex.value + b.position.ratio) / b.chapters.length * 100))
-})
+const progress = computed(() => book.value ? bookProgress(book.value) : 0)
 const enabledCount = computed(() => state.value.sources.filter(s => s.enabled && !s.problems.length).length)
 function persist() {
   if (!ready.value) return
@@ -46,7 +46,9 @@ async function restoreScroll(ratio: number) {
 }
 async function chooseBook(b: Book, id?: string, keep = true) {
   const generation = ++selectionGeneration
+  screen.value = 'reader'
   state.value.activeBookId = b.id
+  b.lastReadAt = Date.now()
   const c = b.chapters.find(ch => ch.id === (id || b.position.chapterId)) ?? b.chapters[0]
   if (!c) return
   if (!keep || b.position.chapterId !== c.id) b.position = { chapterId: c.id, ratio: 0 }
@@ -67,6 +69,21 @@ async function chooseBook(b: Book, id?: string, keep = true) {
     if (generation === selectionGeneration) loadingChapter.value = false
     persist()
   }
+}
+function showShelf() {
+  selectionGeneration++
+  screen.value = 'shelf'; loadingChapter.value = false; chapterError.value = ''
+  persist()
+}
+async function openWorkspace(nextTab: Tab) {
+  const b = book.value
+  state.value.settings.layout = 'workbench'
+  screen.value = 'reader'; tab.value = nextTab
+  if (b) await chooseBook(b)
+}
+function openFromShelf(b: Book) {
+  tab.value = 'library'
+  void chooseBook(b)
 }
 function move(delta: number) {
   const b = book.value, next = b?.chapters[chapterIndex.value + delta]
@@ -93,7 +110,11 @@ async function addTxt(event: Event) {
         state.value.books.push(b); added++
       } catch (e) { failures.push(file.name + ': ' + String(e instanceof Error ? e.message : e)) }
     }
-    if (added) { tab.value = 'library'; await chooseBook(state.value.books[state.value.books.length - 1]!) }
+    if (added) {
+      tab.value = 'library'
+      // Importing from the shelf leaves newly added books there for selection.
+      if (screen.value === 'reader') await chooseBook(state.value.books[state.value.books.length - 1]!)
+    }
     status.value = '已导入 ' + added + ' 本' + (failures.length ? '；' + failures.join('；') : '')
   } finally { busy.value = false; persist() }
 }
@@ -112,6 +133,7 @@ async function addSources(event: Event) {
       } catch (e) { failures.push(file.name + ': ' + String(e instanceof Error ? e.message : e)) }
     }
     state.value.sources = [...map.values()]; tab.value = 'sources'
+    if (screen.value === 'shelf') await openWorkspace('sources')
     status.value = '新增 ' + imported + ' 个，跳过重复 ' + duplicate + ' 个，无效 ' + rejected + ' 个。复杂规则保留但默认禁用。' + failures.join('；')
   } finally { busy.value = false; persist() }
 }
@@ -150,7 +172,7 @@ function deleteBook(b: Book) {
   state.value.books = state.value.books.filter(x => x.id !== b.id)
   if (wasActive) {
     selectionGeneration++; state.value.activeBookId = ''; loadingChapter.value = false; chapterError.value = ''
-    if (state.value.books[0]) void chooseBook(state.value.books[0])
+    if (screen.value === 'reader' && state.value.books[0]) void chooseBook(state.value.books[0])
   }
   persist()
 }
@@ -164,14 +186,13 @@ async function setLayout(layout: Layout) {
 }
 function keyboard(e: KeyboardEvent) {
   const t = e.target as HTMLElement | null
-  if (t?.matches('input,textarea,select,button,[contenteditable="true"]')) return
+  if (t?.matches('input,textarea,select,button,[contenteditable="true"]') || screen.value !== 'reader') return
   if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); move(-1) }
   if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); move(1) }
   if (e.key === 'Escape' && state.value.settings.layout !== 'workbench') void setLayout('workbench')
 }
 onMounted(async () => {
   try { state.value = await loadState(); ready.value = true
-    if (book.value) await chooseBook(book.value)
   } catch (e) { fatal.value = '读取本地数据失败，已暂停写入以保护原数据：' + String(e) }
   window.addEventListener('keydown', keyboard)
 })
@@ -184,24 +205,31 @@ onUnmounted(() => {
   <main :class="['app', state.settings.theme, state.settings.layout]">
     <header class="top">
       <strong>ZRead</strong>
-      <button @click="setLayout('workbench')" :class="{selected:state.settings.layout==='workbench'}">工作台</button>
-      <button @click="setLayout('compact')" :class="{selected:state.settings.layout==='compact'}">精简</button>
-      <button @click="setLayout('line')" :class="{selected:state.settings.layout==='line'}">单行</button>
+      <button @click="showShelf" :class="{selected:screen==='shelf'}" :disabled="!ready">书架</button>
+      <button v-if="screen==='shelf'" :disabled="!ready" @click="openWorkspace('library')">阅读工作台</button>
+      <template v-else>
+        <button @click="setLayout('workbench')" :class="{selected:state.settings.layout==='workbench'}">工作台</button>
+        <button @click="setLayout('compact')" :class="{selected:state.settings.layout==='compact'}">精简</button>
+        <button @click="setLayout('line')" :class="{selected:state.settings.layout==='line'}">单行</button>
+      </template>
       <span class="grow"></span>
       <button @click="state.settings.theme=state.settings.theme==='dark'?'light':'dark'">主题</button>
       <button @click="persist" :disabled="!ready">保存</button>
     </header>
     <p v-if="fatal" class="banner error">{{fatal}}</p>
     <p v-else-if="!ready" class="banner">正在读取本地数据…</p>
+    <BookShelf v-else-if="screen==='shelf'" :books="state.books" :active-book-id="state.activeBookId"
+      :busy="busy" :source-count="state.sources.length" @open="openFromShelf" @remove="deleteBook"
+      @import="fileInput?.click()" @sources="openWorkspace('sources')" @search="openWorkspace('search')" />
     <div v-else class="workarea">
       <nav v-if="state.settings.layout==='workbench'" class="activity">
-        <button @click="tab='library'" :class="{selected:tab==='library'}" title="书架">📚</button>
+        <button @click="tab='library'" :class="{selected:tab==='library'}" title="书籍与章节">📚</button>
         <button @click="tab='sources'" :class="{selected:tab==='sources'}" title="书源">⌘</button>
         <button @click="tab='search'" :class="{selected:tab==='search'}" title="搜索">⌕</button>
       </nav>
       <aside v-if="state.settings.layout==='workbench'" class="sidebar">
         <template v-if="tab==='library'">
-          <div class="section-title">书架 <button :disabled="busy" @click="fileInput?.click()">＋ TXT</button></div>
+          <div class="section-title">书籍与章节 <button :disabled="busy" @click="fileInput?.click()">＋ TXT</button></div>
           <div v-if="!state.books.length" class="muted">导入本地 TXT 或搜索在线书籍。</div>
           <div v-for="b in state.books" :key="b.id" class="book-row">
             <button class="book-name" :class="{selected:b.id===book?.id}" @click="chooseBook(b)">{{b.title}}<small>{{b.kind==='local'?'本地':'在线'}}</small></button>
@@ -243,7 +271,7 @@ onUnmounted(() => {
         </div>
       </section>
     </div>
-    <footer class="status"><span v-if="savingError" class="error">{{savingError}}</span><span v-else>{{status || 'Alt+← / → 切换章节 · Esc 恢复工作台'}}</span><span class="grow"></span><span v-if="book">{{progress}}% · {{chapterIndex+1}}/{{book.chapters.length}}</span></footer>
+    <footer class="status"><span v-if="savingError" class="error">{{savingError}}</span><span v-else>{{status || 'Alt+← / → 切换章节 · Esc 恢复工作台'}}</span><span class="grow"></span><span v-if="book && screen==='reader'">{{progress}}% · {{chapterIndex+1}}/{{book.chapters.length}}</span></footer>
     <input ref="fileInput" type="file" accept=".txt,text/plain" multiple hidden @change="addTxt">
     <input ref="sourceInput" type="file" accept=".json,application/json" multiple hidden @change="addSources">
   </main>

@@ -1,7 +1,7 @@
 export interface Chapter { id: string; title: string; text?: string; url?: string }
 export interface Book {
   id: string; title: string; author: string; kind: 'local' | 'online';
-  sourceId?: string; url?: string; chapters: Chapter[];
+  sourceId?: string; url?: string; chapters: Chapter[]; lastReadAt?: number;
   position: { chapterId: string; ratio: number };
 }
 export interface Source {
@@ -18,3 +18,18 @@ export const initialState = (): State => ({
   version: 1, books: [], sources: [], activeBookId: '',
   settings: { layout: 'workbench', theme: 'dark', fontSize: 17, lineHeight: 1.8 }
 })
+
+export function bookProgress(book: Book): number {
+  const index = book.chapters.findIndex(c => c.id === book.position.chapterId)
+  if (index < 0 || !book.chapters.length) return 0
+  const ratio = Number.isFinite(book.position.ratio) ? Math.max(0, Math.min(1, book.position.ratio)) : 0
+  return Math.max(0, Math.min(100, Math.round((index + ratio) / book.chapters.length * 100)))
+}
+
+export function recentBooks(books: Book[], activeId: string): Book[] {
+  return [...books].sort((a,b) => {
+    const times = (b.lastReadAt ?? 0) - (a.lastReadAt ?? 0)
+    if (times) return times
+    return Number(b.id === activeId) - Number(a.id === activeId)
+  })
+}
