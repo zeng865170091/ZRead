@@ -15,6 +15,7 @@ import {MAX_READER_WINDOW,extendReaderWindow,locateReadingPosition} from './cont
 import {ALL_GROUPS,groupOptions,filterSources,scopedSearchSources,groupSearchResults,type SourceState} from './sourceManagement'
 import { loadState, saveState, saveReadingProgress, fetchHtml } from './storage'
 import {readingProgress,type ReadingProgress} from './readingProgress'
+import {parseEditedSource,sourceEditorText,newSourceTemplate,diagnoseSource} from './sourceEditor'
 import { matchesKnownBook, refreshDirectory, switchBookSource, cacheTargets, clearOnlineCache } from './bookMaintenance'
 import {makeBookmark,searchCachedText,type TextMatch} from './libraryTools'
 import {normalizeReaderSettings,fontCss,type ReaderSettings} from './readerSettings'
@@ -30,6 +31,8 @@ const sourceTotalPages=computed(()=>Math.max(1,Math.ceil(filteredSources.value.l
 const visibleSources=computed(()=>filteredSources.value.slice((sourcePage.value-1)*60,sourcePage.value*60))
 const compatibleFiltered=computed(()=>filteredSources.value.filter(s=>!s.problems.length))
 const testKeyword=ref(''),testingSourceId=ref('')
+const diagnosticSourceId=ref(''),diagnosticResults=ref<SearchResult[]>([])
+const editingSource=ref(false),editingId=ref(''),editorJson=ref(''),editorMessage=ref(''),editorProblems=ref<string[]>([])
 const duplicatePolicy=ref<'skip'|'replace'>('skip')
 watch([sourceFilter,sourceGroup,sourceState],()=>{sourcePage.value=1})
 watch(sourceTotalPages,page=>{sourcePage.value=Math.min(page,sourcePage.value)})
@@ -148,7 +151,7 @@ async function ensureChapterText(b:Book,index:number):Promise<void>{
   const p=(async()=>{
     const source=currentSource(b.sourceId)
     if(!source)throw new Error('书源不存在，已缓存章节仍可阅读')
-    const content=await loadChapter(source,c,fetchHtml,b.chapters[index+1]?.url)
+    const content=await loadChapter(source,c,fetchHtml,b.chapters[index+1]?.url,b.chapters.flatMap(c=>c.url?[c.url]:[]))
     if(!state.value.books.includes(b)||!b.chapters.includes(c)||currentSource(b.sourceId)!==source)throw new Error('书籍或书源已变更，请重试')
     if(!content)throw new Error('未获取到正文')
     c.text=content
@@ -335,7 +338,7 @@ async function addSources(event: Event) {
   } finally { busy.value = false; persist() }
 }
 function recordHealth(source:Source,started:number,found:SearchResult[]|undefined,error?:unknown){
-  if(!state.value.sources.some(s=>s.id===source.id))return
+  if(currentSource(source.id)!==source)return
   source.health={checkedAt:Date.now(),durationMs:Math.max(0,Math.round(performance.now()-started)),
     outcome:found?(found.length?'result':'empty'):'error',count:found?.length??0,
     message:error===undefined?undefined:String(error instanceof Error?error.message:error).slice(0,300)}
@@ -349,16 +352,50 @@ function bulkEnable(enabled:boolean){
 async function testSource(source:Source){
   const key=testKeyword.value.trim()
   if(!key){status.value='请输入单源测试关键词';return}
-  if(source.problems.length||testingSourceId.value||searching.value||maintenance.value)return
-  testingSourceId.value=source.id
+  if(source.problems.length||editorBusy())return
+  testingSourceId.value=source.id;diagnosticSourceId.value=source.id;diagnosticResults.value=[]
   const started=performance.now()
   try{
     const found=await searchSource({...source,enabled:true},key,fetchHtml)
-    recordHealth(source,started,found)
+    recordHealth(source,started,found);diagnosticResults.value=found.slice(0,20)
     status.value=source.name+'：搜索返回 '+found.length+' 条；未验证详情和正文'
   }catch(e){
     recordHealth(source,started,undefined,e)
     status.value=source.name+'：搜索失败 '+String(e instanceof Error?e.message:e)
+  }finally{testingSourceId.value='';persist()}
+}
+
+function editorBusy(){return !!testingSourceId.value||searching.value||!!maintenance.value||busy.value}
+function openSourceEditor(source?:Source){
+  if(editorBusy())return
+  editingId.value=source?.id||'';editorJson.value=source?sourceEditorText(source):newSourceTemplate()
+  editorMessage.value='';editorProblems.value=[];editingSource.value=true
+}
+function checkEdited(save=false){
+  if(editorBusy())return
+  try{
+    const original=editingId.value?currentSource(editingId.value):undefined
+    if(editingId.value&&!original)throw new Error('书源已移除')
+    const candidate=parseEditedSource(editorJson.value,original)
+    if(!original&&currentSource(candidate.id))throw new Error('该地址书源已存在，请编辑原书源')
+    editorProblems.value=candidate.problems
+    editorMessage.value=candidate.problems.length?'有 '+candidate.problems.length+' 个静态兼容问题；保存后保持禁用':'静态规则检查通过（不代表实际在线可用）'
+    if(!save)return
+    const sources=original?state.value.sources.map(s=>s===original?candidate:s):[...state.value.sources,candidate]
+    ensureSnapshotCapacity({...state.value,sources})
+    state.value.sources=sources
+    if(diagnosticSourceId.value===candidate.id){diagnosticResults.value=[];diagnosticSourceId.value=''}
+    editingSource.value=false;status.value='已保存书源 '+candidate.name;persist()
+  }catch(e){editorProblems.value=[];editorMessage.value=String(e instanceof Error?e.message:e)}
+}
+async function testFullChain(source:Source,result:SearchResult){
+  if(editorBusy()||source.problems.length||diagnosticSourceId.value!==source.id)return
+  testingSourceId.value=source.id
+  try{
+    const diagnostic=await diagnoseSource(source,result,fetchHtml)
+    if(currentSource(source.id)!==source)return
+    source.diagnostic=diagnostic
+    status.value=source.name+'：'+(diagnostic.stages.every(s=>s.outcome==='ok')?'详情、目录、正文通过':'链路检测发现问题')
   }finally{testingSourceId.value='';persist()}
 }
 async function search() {
@@ -465,7 +502,7 @@ async function changeSource(result:SearchResult){
     const replacement=switchBookSource(b,next)
     const current=b.position.chapterId,index=replacement.chapters.findIndex(c=>c.id===replacement.position.chapterId)
     const c=replacement.chapters[index]!
-    c.text=await loadChapter(src,c,fetchHtml,replacement.chapters[index+1]?.url)
+    c.text=await loadChapter(src,c,fetchHtml,replacement.chapters[index+1]?.url,replacement.chapters.flatMap(c=>c.url?[c.url]:[]))
     if(!stillCurrent(b,g,src)||book.value!==b||b.position.chapterId!==current)return
     if(!window.confirm('已匹配当前章节，换源后从该章开头阅读，书签也定位到匹配章节开头。旧源缓存将被清除，确定换源？'))return
     const duplicate=state.value.books.some(x=>x.id!==b.id&&x.sourceId===replacement.sourceId&&x.url===replacement.url)
@@ -563,7 +600,7 @@ function deleteBook(b: Book) {
   persist()
 }
 function deleteSource(src: Source) {
-  if(maintenance.value)return
+  if(editorBusy())return
   if (!window.confirm('移除书源？由它添加的书籍及已缓存章节会保留。')) return
   state.value.sources = state.value.sources.filter(s => s.id !== src.id); persist()
 }
@@ -591,6 +628,7 @@ function pageScroll(direction:1|-1){
 function keyboard(e: KeyboardEvent) {
   const t = e.target as HTMLElement | null
   if(screen.value!=='reader')return
+  if(e.key==='Escape'&&editingSource.value){e.preventDefault();editingSource.value=false;return}
   if(e.key==='Escape'&&showSettings.value){e.preventDefault();showSettings.value=false;return}
   if(e.key==='Escape'&&state.value.settings.layout!=='workbench'){void setLayout('workbench');return}
   if(t?.matches('input,textarea,select,[contenteditable="true"]')||!state.value.settings.shortcuts)return
@@ -665,7 +703,7 @@ onUnmounted(() => {
           <button v-for="c in book?.chapters" :key="c.id" class="chapter-row" :class="{selected:c.id===chapter?.id}" @click="chooseBook(book!,c.id,false)">{{c.title}} <small v-if="c.text!==undefined">✓</small></button>
         </template>
         <template v-if="tab==='sources'">
-          <div class="section-title">书源 {{enabledCount}}/{{state.sources.length}} <button :disabled="busy||!!maintenance" @click="sourceInput?.click()">＋ JSON</button></div>
+          <div class="section-title">书源 {{enabledCount}}/{{state.sources.length}} <div class="source-tools"><button :disabled="editorBusy()" @click="openSourceEditor()">新建</button><button :disabled="editorBusy()" @click="sourceInput?.click()">＋ JSON</button></div></div>
           <p class="muted">支持 CSS、XPath、JSONPath、净化、GET/POST 与 UTF-8/GBK 查询；不执行 JS。静态通过不代表实际站点可用。</p>
           <input v-model="sourceFilter" aria-label="筛选书源" placeholder="筛选书源名称／分组" style="width:100%">
           <div class="source-tools">
@@ -678,7 +716,7 @@ onUnmounted(() => {
           <input v-model="testKeyword" aria-label="单源测试关键词" placeholder="单源测试关键词" style="width:100%">
           <div v-if="sourceTotalPages>1" class="section-title"><button :disabled="sourcePage<=1" @click="sourcePage--">上一页</button><small>{{sourcePage}} / {{sourceTotalPages}}</small><button :disabled="sourcePage>=sourceTotalPages" @click="sourcePage++">下一页</button></div>
           <article v-for="s in visibleSources" :key="s.id" class="source-row">
-            <div><label><input type="checkbox" v-model="s.enabled" @change="persist" :disabled="!!s.problems.length||!!maintenance"> {{s.name}}</label><button @click="deleteSource(s)">×</button></div>
+            <div><label><input type="checkbox" v-model="s.enabled" @change="persist" :disabled="!!s.problems.length||!!maintenance"> {{s.name}}</label><span><button :disabled="editorBusy()" @click="openSourceEditor(s)">编辑</button><button :disabled="editorBusy()" @click="deleteSource(s)">×</button></span></div>
             <small>{{s.group || '未分组'}} · {{s.origin}}</small>
             <div class="source-tools">
               <small v-if="s.health">最近搜索：{{s.health.outcome==='result'?'返回 '+s.health.count+' 条':s.health.outcome==='empty'?'无结果':'失败'}} · {{s.health.durationMs}}ms</small>
@@ -686,6 +724,12 @@ onUnmounted(() => {
               <button :disabled="!!s.problems.length||!!testingSourceId||searching" @click="testSource(s)">{{testingSourceId===s.id?'测试中…':'单源测试'}}</button>
             </div>
             <small v-if="s.health?.message" class="error">{{s.health.message}}</small>
+            <details v-if="diagnosticSourceId===s.id&&diagnosticResults.length"><summary>选择合法样本检测详情/目录/正文</summary>
+              <div v-for="r in diagnosticResults" :key="r.url" class="source-tools"><small>{{r.title}} · {{r.author}}</small><button :disabled="editorBusy()" @click="testFullChain(s,r)">检测链路</button></div>
+            </details>
+            <details v-if="s.diagnostic"><summary>最近完整链路 · {{s.diagnostic.title}}</summary>
+              <small v-for="stage in s.diagnostic.stages" :key="stage.stage" :class="{error:stage.outcome==='error'}">{{stage.stage==='detail'?'详情':stage.stage==='toc'?'目录':'正文'}}：{{stage.outcome==='ok'?'通过':'失败'}} · {{stage.summary}}</small>
+            </details>
             <details v-if="s.problems.length"><summary>规则不兼容（{{s.problems.length}}）</summary><ul><li v-for="p in s.problems" :key="p">{{p}}</li></ul></details>
           </article>
         </template>
@@ -750,7 +794,16 @@ onUnmounted(() => {
       </section>
     </div>
     <footer class="status"><span v-if="savingError" class="error">{{savingError}}</span><span v-else>{{status || 'Alt+← / → 切章 · Ctrl+B 切换精简 · Ctrl+F 检索 · Esc 恢复'}}</span><span class="grow"></span><span v-if="book && screen==='reader'">{{progress}}% · {{chapterIndex+1}}/{{book.chapters.length}}</span></footer>
-    <div v-if="showSettings" class="about-overlay" @click.self="showSettings=false">
+    <div v-if="editingSource" class="about-overlay" @click.self="editingSource=false">
+      <section class="about-panel source-editor" role="dialog" aria-label="书源编辑器">
+        <div class="section-title">书源编辑器 <button @click="editingSource=false">关闭 ×</button></div>
+        <p class="muted">修改本地 Legado JSON（含名称、分组及规则）。检查不发送网络请求；不支持的规则保存后禁用。</p>
+        <textarea v-model="editorJson" aria-label="书源 JSON" spellcheck="false"></textarea>
+        <p>{{editorMessage}}</p><ul v-if="editorProblems.length"><li v-for="problem in editorProblems" :key="problem">{{problem}}</li></ul>
+        <div class="source-tools"><button @click="checkEdited()">静态检查</button><button @click="checkEdited(true)">保存书源</button></div>
+      </section>
+    </div>
+    <div v-if="showSettings"  class="about-overlay" @click.self="showSettings=false">
       <section class="about-panel settings-panel" role="dialog" aria-label="阅读设置">
         <div class="section-title">阅读设置 <button @click="showSettings=false">关闭 ×</button></div>
         <label>主题 <select :value="state.settings.theme" @change="changeSettings({theme:($event.target as HTMLSelectElement).value as ReaderSettings['theme']})"><option value="dark">深色</option><option value="light">浅色</option><option value="warm">暖色</option></select></label>
@@ -764,7 +817,7 @@ onUnmounted(() => {
       </section>
     </div>
     <div v-if="showAbout"  class="about-overlay" @click.self="showAbout=false">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.8 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.9 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>

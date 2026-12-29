@@ -36,3 +36,5 @@ button.primary{background:var(--accent);color:white}button.primary:hover:not(:di
 .settings-panel label{display:flex;gap:10px;align-items:center;justify-content:space-between}
 .settings-panel select,.settings-panel input[type=number]{color:var(--fg);background:var(--bg);border:1px solid var(--border);padding:5px;min-width:115px;border-radius:2px}
 .settings-panel p{margin:4px 0}
+.source-editor textarea{display:block;width:100%;height:min(440px,50vh);resize:vertical;background:var(--bg);color:var(--fg);padding:10px;border:1px solid var(--border);font:12px Consolas,monospace;line-height:1.55;white-space:pre}
+.source-editor p,.source-editor li{overflow-wrap:anywhere}

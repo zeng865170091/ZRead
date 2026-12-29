@@ -131,3 +131,27 @@ export function compileSearchRequest(base:string,template:string,keyword:string,
 export function sourceGetOptions(origin:string,rawHeader:unknown):RequestOptions{
   return {method:'GET',headers:safeHeaders(rawHeader,origin)}
 }
+
+/** Resource links may declare a static per-URL GET/POST plan. They cannot
+ * interpolate search keywords, execute code, or change the original origin. */
+export function compileResourceRequest(base:string,reference:string,sourceHeader?:unknown):RequestPlan{
+  const baseUrl=base.split(/,\s*\{/)[0]!
+  if(/\{\{|@js:|<\s*\/?\s*js\b/i.test(reference))throw new Error('详情/目录/正文只接受已解析的静态请求')
+  if(reference.length>12000)throw new Error('资源请求地址及参数超过上限')
+  return compileSearchRequest(baseUrl,reference,'',1,sourceHeader)
+}
+export function normalizeResourceReference(base:string,input:string):string{
+  if(!/,\s*\{/.test(input)){
+    if(input.length>12000||/\{\{|@js:|<\s*\/?\s*js\b/i.test(input))throw new Error('资源地址含动态规则或超长')
+    const url=sameOriginUrl(base.split(/,\s*\{/)[0]!,input)
+    if(url.length>12000)throw new Error('资源地址超过上限')
+    return url
+  }
+  const plan=compileResourceRequest(base,input)
+  // Plain links keep the old identity. Explicit plans retain a canonical
+  // representation so POST bodies with the same endpoint cannot mix cache.
+  const headers=Object.fromEntries(Object.entries(plan.options.headers).sort(([a],[b])=>a.localeCompare(b)))
+  const result=plan.url+','+JSON.stringify({...plan.options,headers})
+  if(result.length>12000)throw new Error('资源请求地址及参数超过上限')
+  return result
+}

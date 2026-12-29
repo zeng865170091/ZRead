@@ -1,6 +1,6 @@
 import { markRaw } from 'vue'
 import {MAX_SOURCE_RECORDS} from './importLimits'
-import {compileSearchRequest,sameOriginUrl,safeHeaders,sourceGetOptions,type RequestOptions,type RequestPlan} from './legado/requests'
+import {compileSearchRequest,safeHeaders,compileResourceRequest,normalizeResourceReference,type RequestOptions,type RequestPlan} from './legado/requests'
 export {compileSearchRequest} from './legado/requests'
 import type { Book, Chapter, Source, SearchResult } from './models'
 import { parseResponse, listRule, valueRule, cleanText, inspectRule, assertDeclarative, type Context } from './legado/rules'
@@ -19,8 +19,7 @@ const ruleKeys = {
   ruleContent: ['content']
 } as const
 export function allowedUrl(base:string,input:string):string{
-  if(/,\s*\{/.test(input))throw new Error('详情、目录、正文的独立 URL 参数暂未支持')
-  return sameOriginUrl(base,input)
+  return normalizeResourceReference(base,input)
 }
 export function compileSearchUrl(base:string,template:string,keyword:string,page=1):string{
   const plan=compileSearchRequest(base,template,keyword,page)
@@ -124,10 +123,15 @@ export async function searchSourcePages(source:Source,keyword:string,fetch:Fetch
   }
   return {results,pages}
 }
-export async function openOnlineBook(source: Source, result: SearchResult, fetch: FetchHtml): Promise<Book> {
+async function fetchResource(source:Source,ref:string,fetch:FetchHtml){
+  const plan=compileResourceRequest(source.origin,ref,source.raw.header)
+  return parseResponse(await fetch(source.origin,plan.url,plan.options))
+}
+export type OnlineStage='detail'|'toc'
+export async function openOnlineBook(source: Source, result: SearchResult, fetch: FetchHtml,onStage?:(stage:OnlineStage,summary:string)=>void): Promise<Book> {
   requireSupported(source)
   let url = allowedUrl(source.origin, result.url)
-  let d = parseResponse(await fetch(source.origin, url,sourceGetOptions(source.origin,source.raw.header)))
+  let d = await fetchResource(source,url,fetch)
   const info = obj(source.raw.ruleBookInfo)
   const init=str(info.init);let detail:Context=d
   if(init){
@@ -136,13 +140,15 @@ export async function openOnlineBook(source: Source, result: SearchResult, fetch
   }
   const title = valueRule(detail, str(info.name)) || result.title
   const author = valueRule(detail, str(info.author)) || result.author
+  onStage?.('detail',title+(author?' · '+author:''))
   const toc = valueRule(detail, str(info.tocUrl))
-  if (toc) { const next = allowedUrl(url, toc); if (next !== url) { url = next; d = parseResponse(await fetch(source.origin, url,sourceGetOptions(source.origin,source.raw.header))) } }
+  if (toc) { const next = allowedUrl(url, toc); if (next !== url) { url = next; d = await fetchResource(source,url,fetch) } }
   const rule = obj(source.raw.ruleToc); const dedup = new Set<string>(),visited=new Set<string>()
   const chapters: Chapter[] = []
-  // Only follow explicit same-origin TOC pagination; no silent truncation if
-  // the configured maximum is exceeded or the source loops.
-  for(let page=0;page<8;page++){
+  // Explicit single next link or a finite list of page links. Deduplicate a
+  // page menu across pages, but reject an actual single-link loop.
+  const queue:string[]=[]
+  for(let page=0;page<16;page++){
     if(visited.has(url))throw new Error('目录分页出现循环')
     visited.add(url)
     for(const el of listRule(d,str(rule.chapterList))){
@@ -154,37 +160,58 @@ export async function openOnlineBook(source: Source, result: SearchResult, fetch
       }catch{/* Reject cross-origin or malformed book URLs. */}
     }
     const next=valueRule(d,str(rule.nextTocUrl))
-    if(!next)break
-    if(page===7)throw new Error('目录分页超过 8 页，尚未完整加载')
-    url=allowedUrl(url,next);d=parseResponse(await fetch(source.origin,url,sourceGetOptions(source.origin,source.raw.header)))
+    const links=next.split('\n').map(s=>s.trim()).filter(Boolean)
+    for(const link of links){
+      const target=allowedUrl(url,link)
+      if(visited.has(target)){
+        if(links.length===1&&!queue.length)throw new Error('目录分页出现循环')
+        continue
+      }
+      if(!queue.includes(target))queue.push(target)
+    }
+    if(!queue.length)break
+    if(page===15||queue.length+visited.size>16)throw new Error('目录分页超过 16 页，尚未完整加载')
+    url=queue.shift()!;d=await fetchResource(source,url,fetch)
   }
   if (!chapters.length) throw new Error('没有识别到章节，请核对目录规则')
+  onStage?.('toc',chapters.length+' 章')
   return { id: crypto.randomUUID(), title, author, kind: 'online', sourceId: source.id, url: result.url, chapters, position: { chapterId: chapters[0]!.id, ratio: 0 } }
 }
-export async function loadChapter(source: Source, chapter: Chapter, fetch: FetchHtml, nextChapterUrl?:string): Promise<string> {
+export async function loadChapter(source: Source, chapter: Chapter, fetch: FetchHtml, nextChapterUrl?:string,knownChapters?:readonly string[]): Promise<string> {
   requireSupported(source)
   const rule=obj(source.raw.ruleContent)
   const parts:string[]=[];const visited=new Set<string>()
   let url=allowedUrl(source.origin,chapter.url||'')
   const boundary=nextChapterUrl?allowedUrl(source.origin,nextChapterUrl):''
+  const known=new Set((knownChapters??[]).map(ref=>allowedUrl(source.origin,ref)))
+  const queue:string[]=[]
   let total=0
   for(let page=0;page<8;page++){
     if(visited.has(url))throw new Error('正文分页出现循环')
     visited.add(url)
-    const d=parseResponse(await fetch(source.origin,url,sourceGetOptions(source.origin,source.raw.header)))
+    const d=await fetchResource(source,url,fetch)
     const content=valueRule(d,str(rule.content))
     if(!content)throw new Error('正文为空，请核对书源规则')
     total+=content.length;if(total>2*1024*1024)throw new Error('正文分页内容超过上限')
     parts.push(content)
     const next=valueRule(d,str(rule.nextContentUrl))
-    if(!next)break
-    if(next.includes('\n'))throw new Error('正文分页规则出现多个不同地址，暂不支持')
-    const target=allowedUrl(url,next)
-    if(target===boundary)break
-    if(visited.has(target))throw new Error('正文分页出现循环')
-    if(!boundary)throw new Error('缺少下一章地址，无法确认正文分页边界')
-    if(page===7)throw new Error('正文分页超过 8 页，尚未完整加载')
-    url=target
+    if(!next&&!queue.length)break
+    const links=next.split('\n').map(s=>s.trim()).filter(Boolean)
+    if(links.length>1&&!knownChapters)throw new Error('缺少完整目录，无法安全判断多地址正文分页')
+    for(const link of links){
+      const target=allowedUrl(url,link)
+      if(target===boundary)continue
+      if(visited.has(target)){
+        if(links.length===1&&!queue.length)throw new Error('正文分页出现循环')
+        continue
+      }
+      if(known.has(target))throw new Error('正文分页指向其他已知章节，已阻止混章')
+      if(!boundary)throw new Error('缺少下一章地址，无法确认正文分页边界')
+      if(!queue.includes(target))queue.push(target)
+    }
+    if(!queue.length)break
+    if(page===7||visited.size+queue.length>8)throw new Error('正文分页超过 8 页，尚未完整加载')
+    url=queue.shift()!
   }
   const value=cleanText(parts.join('\n'),str(rule.replaceRegex))
   if(!value)throw new Error('净化后正文为空，请核对书源规则')

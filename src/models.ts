@@ -6,9 +6,10 @@ export interface Book {
   position: { chapterId: string; ratio: number; anchor?: 'section' };
 }
 export interface SourceHealth {checkedAt:number;durationMs:number;outcome:'result'|'empty'|'error';count:number;message?:string}
+export interface SourceDiagnostic {checkedAt:number;durationMs:number;title:string;stages:{stage:'detail'|'toc'|'content';outcome:'ok'|'error';summary:string}[]}
 export interface Source {
   id: string; name: string; group: string; origin: string; enabled: boolean;
-  raw: Record<string, unknown>; problems: string[]; health?:SourceHealth;
+  raw: Record<string, unknown>; problems: string[]; health?:SourceHealth; diagnostic?:SourceDiagnostic;
 }
 export interface SearchResult { sourceId: string; title: string; author: string; url: string }
 export type Layout = 'workbench' | 'compact' | 'line'
