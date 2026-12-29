@@ -1,0 +1,44 @@
+import type {Book, Chapter, SearchResult} from './models'
+
+const normalized=(s:string)=>s.normalize('NFKC').toLowerCase().replace(/\s+/g,' ').trim()
+export function matchesKnownBook(a:Pick<Book,'title'|'author'>,b:Pick<SearchResult,'title'|'author'>):boolean{
+  return !!normalized(a.title)&&!!normalized(a.author)&&normalized(a.title)===normalized(b.title)&&normalized(a.author)===normalized(b.author)
+}
+export function refreshDirectory(old:Book,next:Book):{chapters:Chapter[];added:number}{
+  if(old.kind!=='online'||next.kind!=='online'||old.sourceId!==next.sourceId||old.url!==next.url||
+    normalized(old.title)!==normalized(next.title)||
+    (old.author&&next.author&&normalized(old.author)!==normalized(next.author)))throw new Error('新目录书籍身份不一致，原目录保留')
+  if(next.chapters.length<old.chapters.length)throw new Error('新目录缩短，原目录保留')
+  // Only append. Existing cache and current chapter identity stay tied to the
+  // exact same URL, title and ordinal, never to a guessed replacement.
+  for(let i=0;i<old.chapters.length;i++){
+    const a=old.chapters[i]!,b=next.chapters[i]!
+    if(a.id!==b.id||a.url!==b.url||normalized(a.title)!==normalized(b.title))throw new Error('新目录存在改名、换地址或重排，原目录保留')
+  }
+  const added=next.chapters.length-old.chapters.length
+  return {chapters:[...old.chapters,...next.chapters.slice(old.chapters.length).map(c=>({...c,text:undefined}))],added}
+}
+export function switchBookSource(old:Book,next:Book):Book{
+  if(old.kind!=='online'||next.kind!=='online'||old.sourceId===next.sourceId||!matchesKnownBook(old,next))
+    throw new Error('候选书源与原书的书名、作者不完全匹配')
+  const current=old.chapters.find(c=>c.id===old.position.chapterId)
+  if(!current)throw new Error('无法确认原书当前章节')
+  const matches=next.chapters.filter(c=>normalized(c.title)===normalized(current.title))
+  const originals=old.chapters.filter(c=>normalized(c.title)===normalized(current.title))
+  if(!normalized(current.title)||matches.length!==1||originals.length!==1)throw new Error('当前章节名称在新旧目录中无法唯一匹配，保留原书')
+  // The new edition may have different paragraph lengths. Start from the
+  // matched chapter beginning, and do not copy the old source's cached text.
+  return {...next,id:old.id,lastReadAt:old.lastReadAt,chapters:next.chapters.map(c=>({...c,text:undefined})),
+    position:{chapterId:matches[0]!.id,ratio:0,anchor:'section'}}
+}
+export function cacheTargets(book:Book,limit:number):number[]{
+  if(book.kind!=='online'||!Number.isInteger(limit)||limit<1)return []
+  const current=Math.max(0,book.chapters.findIndex(c=>c.id===book.position.chapterId))
+  return book.chapters.flatMap((c,i)=>i>=current&&c.text===undefined?[i]:[]).slice(0,Math.min(limit,100))
+}
+export function clearOnlineCache(book:Book,keep:Set<string>):number{
+  if(book.kind!=='online')return 0
+  let cleared=0
+  for(const c of book.chapters)if(c.text!==undefined&&!keep.has(c.id)){delete c.text;cleared++}
+  return cleared
+}

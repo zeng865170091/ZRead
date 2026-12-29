@@ -13,6 +13,7 @@ import {ensureSnapshotCapacity} from './importLimits'
 import {MAX_READER_WINDOW,extendReaderWindow,locateReadingPosition} from './continuous'
 import {ALL_GROUPS,groupOptions,filterSources,scopedSearchSources,groupSearchResults,type SourceState} from './sourceManagement'
 import { loadState, saveState, fetchHtml } from './storage'
+import { matchesKnownBook, refreshDirectory, switchBookSource, cacheTargets, clearOnlineCache } from './bookMaintenance'
 
 const state = ref(initialState())
 const ready = ref(false), fatal = ref(''), status = ref(''), savingError = ref('')
@@ -38,6 +39,9 @@ const groupedResults=computed(()=>groupSearchResults(results.value))
 const searchTotalPages=computed(()=>Math.max(1,Math.ceil(groupedResults.value.length/40)))
 const resultPage=computed(()=>groupedResults.value.slice((searchPage.value-1)*40,searchPage.value*40))
 watch(searchTotalPages,page=>{searchPage.value=Math.min(page,searchPage.value)})
+const maintenance=ref(''),maintenanceError=ref(''), switchCandidates=ref<SearchResult[]>([]),switchFor=ref(''),switchChecked=ref(0),switchTotal=ref(0)
+const cacheDone=ref(0),cacheTotal=ref(0),cacheLimit=ref(20)
+let maintenanceGeneration=0
 const busy = ref(false), loadingChapter = ref(false), chapterError = ref('')
 const renderIndices=ref<number[]>([]),paging=ref(false),pagingError=ref(''),pagingDirection=ref<1|-1>(1)
 const pendingChapterLoads=new Map<string,Promise<void>>()
@@ -51,6 +55,7 @@ const visibleChapters=computed(()=>renderIndices.value.flatMap(index=>{
   const c=book.value?.chapters[index]
   return c?[{index,c}]:[]
 }))
+const cachedCount=computed(()=>book.value?.chapters.filter(c=>c.text!==undefined).length??0)
 const progress = computed(() => book.value ? bookProgress(book.value) : 0)
 const enabledCount = computed(() => state.value.sources.filter(s => s.enabled && !s.problems.length).length)
 function persist() {
@@ -108,12 +113,13 @@ async function restoreScroll(position:Book['position'],generation=selectionGener
 async function ensureChapterText(b:Book,index:number):Promise<void>{
   const c=b.chapters[index];if(!c)throw new Error('章节不存在')
   if(c.text!==undefined)return
-  const key=b.id+'::'+c.id
+  const key=b.id+'::'+b.sourceId+'::'+c.id
   const existing=pendingChapterLoads.get(key);if(existing)return existing
   const p=(async()=>{
     const source=currentSource(b.sourceId)
     if(!source)throw new Error('书源不存在，已缓存章节仍可阅读')
     const content=await loadChapter(source,c,fetchHtml,b.chapters[index+1]?.url)
+    if(!state.value.books.includes(b)||!b.chapters.includes(c)||currentSource(b.sourceId)!==source)throw new Error('书籍或书源已变更，请重试')
     if(!content)throw new Error('未获取到正文')
     c.text=content
     try{ensureSnapshotCapacity(state.value)}catch(e){delete c.text;throw e}
@@ -271,7 +277,7 @@ async function addTxt(event: Event) {
 }
 async function addSources(event: Event) {
   const input = event.target as HTMLInputElement; const files = [...(input.files ?? [])]; input.value = ''
-  if (!files.length) return
+  if (!files.length||maintenance.value) return
   busy.value = true
   try {
     let map = new Map(state.value.sources.map(s => [s.id, s])); let imported = 0, rejected = 0, duplicate = 0, replaced=0
@@ -314,7 +320,7 @@ function bulkEnable(enabled:boolean){
 async function testSource(source:Source){
   const key=testKeyword.value.trim()
   if(!key){status.value='请输入单源测试关键词';return}
-  if(source.problems.length||testingSourceId.value||searching.value)return
+  if(source.problems.length||testingSourceId.value||searching.value||maintenance.value)return
   testingSourceId.value=source.id
   const started=performance.now()
   try{
@@ -327,7 +333,7 @@ async function testSource(source:Source){
   }finally{testingSourceId.value='';persist()}
 }
 async function search() {
-  const word = query.value.trim(); if (!word) return
+  const word = query.value.trim(); if (!word||maintenance.value) return
   const active=scopedSearchSources(state.value.sources,searchGroup.value,searchLimit.value)
   if (!active.length) { status.value = '当前范围没有启用的静态兼容书源'; return }
   const generation = ++searchGeneration
@@ -350,17 +356,117 @@ async function search() {
 }
 function cancelSearch() { searchGeneration++; searching.value = false; status.value = '停止剩余搜索，已发请求的迟到结果不会加入书架';persist() }
 async function addOnline(result: SearchResult) {
-  const src = currentSource(result.sourceId); if (!src) return
+  const src = currentSource(result.sourceId); if (!src||maintenance.value) return
   const existing = state.value.books.find(b => b.kind === 'online' && b.sourceId === src.id && b.url === result.url)
   if (existing) { tab.value = 'library'; await chooseBook(existing); return }
   busy.value = true
   try {
     const loaded = await openOnlineBook(src, result, fetchHtml)
+    ensureSnapshotCapacity({...state.value,books:[...state.value.books,loaded]})
     state.value.books.push(loaded); tab.value = 'library'; await chooseBook(state.value.books[state.value.books.length - 1]!)
     status.value = '已加入书架'
   } catch (e) { message(e) } finally { busy.value = false; persist() }
 }
+
+function startMaintenance(label:string){
+  if(maintenance.value||busy.value||searching.value||testingSourceId.value)return 0
+  maintenance.value=label;maintenanceError.value='';return ++maintenanceGeneration
+}
+function stopMaintenance(){
+  maintenanceGeneration++;maintenance.value='';status.value='停止后续操作，已完成的缓存保留'
+}
+function stillCurrent(b:Book,g:number,src?:Source){
+  return g===maintenanceGeneration&&state.value.books.includes(b)&&(!src||currentSource(src.id)===src)
+}
+function finishMaintenance(g:number){if(g===maintenanceGeneration){maintenance.value='';persist()}}
+function maintenanceFailure(g:number,e:unknown){
+  if(g===maintenanceGeneration)maintenanceError.value=e instanceof Error?e.message:String(e)
+}
+async function refreshCurrent(){
+  const b=book.value;if(!b||b.kind!=='online')return
+  const src=currentSource(b.sourceId);if(!src||!b.url){maintenanceError.value='书源不存在';return}
+  const g=startMaintenance('刷新目录');if(!g)return
+  try{
+    const next=await openOnlineBook(src,{sourceId:src.id,title:b.title,author:b.author,url:b.url},fetchHtml)
+    if(!stillCurrent(b,g,src))return
+    const merged=refreshDirectory(b,next)
+    ensureSnapshotCapacity({...state.value,books:state.value.books.map(x=>x===b?{...b,chapters:merged.chapters}:x)})
+    b.chapters=merged.chapters; b.author=b.author||next.author
+    status.value=merged.added?'目录新增 '+merged.added+' 章，阅读位置和旧缓存已保留':'目录已是最新'
+    if(merged.added&&book.value===b&&screen.value==='reader')void fillShortReader(selectionGeneration)
+  }catch(e){maintenanceFailure(g,e)}finally{finishMaintenance(g)}
+}
+async function findSwitchSources(){
+  const current=book.value;if(!current||current.kind!=='online')return
+  const b:Book=current
+  if(!b.author.trim()){maintenanceError.value='原书作者未知，无法安全确认换源书籍身份';return}
+  const g=startMaintenance('查找换源');if(!g)return
+  switchFor.value=b.id;switchCandidates.value=[];switchChecked.value=0
+  const sources=scopedSearchSources(state.value.sources,ALL_GROUPS,0).filter(s=>s.id!==b.sourceId).slice(0,100)
+  switchTotal.value=sources.length
+  let index=0
+  async function worker(){
+    while(stillCurrent(b,g)&&index<sources.length){
+      const source=sources[index++]!
+      try{
+        const found=await searchSource(source,b.title,fetchHtml)
+        if(stillCurrent(b,g,source))switchCandidates.value.push(...found.filter(r=>matchesKnownBook(b,r)))
+      }catch{/* A failing alternative does not change the current source. */}
+      finally{if(stillCurrent(b,g))switchChecked.value++}
+    }
+  }
+  try{
+    await Promise.all(Array.from({length:Math.min(3,sources.length)},worker))
+    if(stillCurrent(b,g))status.value='找到 '+switchCandidates.value.length+' 个同名同作者候选，选择后校验目录'
+  }finally{finishMaintenance(g)}
+}
+async function changeSource(result:SearchResult){
+  const b=book.value,src=currentSource(result.sourceId)
+  if(!b||switchFor.value!==b.id||!src||!matchesKnownBook(b,result))return
+  const g=startMaintenance('校验换源');if(!g)return
+  try{
+    const next=await openOnlineBook(src,result,fetchHtml)
+    if(!stillCurrent(b,g,src)||book.value!==b)return
+    const replacement=switchBookSource(b,next)
+    const current=b.position.chapterId,index=replacement.chapters.findIndex(c=>c.id===replacement.position.chapterId)
+    const c=replacement.chapters[index]!
+    c.text=await loadChapter(src,c,fetchHtml,replacement.chapters[index+1]?.url)
+    if(!stillCurrent(b,g,src)||book.value!==b||b.position.chapterId!==current)return
+    if(!window.confirm('已匹配当前章节，换源后从该章开头阅读。旧源缓存将被清除，确定换源？'))return
+    const duplicate=state.value.books.some(x=>x.id!==b.id&&x.sourceId===replacement.sourceId&&x.url===replacement.url)
+    if(duplicate)throw new Error('书架已有这个来源的书籍，避免重复覆盖')
+    ensureSnapshotCapacity({...state.value,books:state.value.books.map(x=>x===b?replacement:x)})
+    const i=state.value.books.indexOf(b);state.value.books[i]=replacement
+    switchCandidates.value=[];switchFor.value=''
+    await chooseBook(state.value.books[i]!)
+    status.value='换源成功，已匹配原章节；未混用旧正文'
+  }catch(e){maintenanceFailure(g,e)}finally{finishMaintenance(g)}
+}
+async function downloadCache(){
+  const b=book.value;if(!b||b.kind!=='online')return
+  const g=startMaintenance('缓存章节');if(!g)return
+  const targets=cacheTargets(b,cacheLimit.value)
+  cacheDone.value=0;cacheTotal.value=targets.length
+  try{
+    for(const i of targets){
+      if(!stillCurrent(b,g))break
+      await ensureChapterText(b,i)
+      if(!stillCurrent(b,g))break
+      cacheDone.value++;persist()
+    }
+    if(stillCurrent(b,g))status.value='已缓存 '+cacheDone.value+' 章；可离线阅读'
+  }catch(e){maintenanceFailure(g,e)}finally{finishMaintenance(g)}
+}
+function clearCache(){
+  const b=book.value;if(!b||b.kind!=='online'||maintenance.value||loadingChapter.value||paging.value)return
+  if([...pendingChapterLoads.keys()].some(key=>key.startsWith(b.id+'::'))){maintenanceError.value='仍有章节请求在途，请完成后再清理';return}
+  const keep=new Set(visibleChapters.value.map(x=>x.c.id));keep.add(b.position.chapterId)
+  if(!window.confirm('清除该在线书籍的其他本地正文缓存？当前可见章节保留。'))return
+  status.value='已清除 '+clearOnlineCache(b,keep)+' 章缓存';persist()
+}
+
 function deleteBook(b: Book) {
+  if(maintenance.value)return
   if (!window.confirm('从 ZRead 书架移除《' + b.title + '》及本地缓存？原始 TXT 文件不受影响。')) return
   const wasActive = state.value.activeBookId === b.id
   state.value.books = state.value.books.filter(x => x.id !== b.id)
@@ -371,6 +477,7 @@ function deleteBook(b: Book) {
   persist()
 }
 function deleteSource(src: Source) {
+  if(maintenance.value)return
   if (!window.confirm('移除书源？由它添加的书籍及已缓存章节会保留。')) return
   state.value.sources = state.value.sources.filter(s => s.id !== src.id); persist()
 }
@@ -432,24 +539,36 @@ onUnmounted(() => {
             <button class="book-name" :class="{selected:b.id===book?.id}" @click="chooseBook(b)">{{b.title}}<small>{{b.kind==='local'?'本地':'在线'}}</small></button>
             <button @click="deleteBook(b)" title="移除书籍">×</button>
           </div>
+          <section v-if="book?.kind==='online'" class="book-tools">
+            <div class="section-title">在线书籍管理</div>
+            <small>{{currentSource(book.sourceId)?.name||'原书源已移除'}} · 缓存 {{cachedCount}}/{{book.chapters.length}} 章</small>
+            <div class="source-tools"><button :disabled="!!maintenance||busy" @click="refreshCurrent">刷新目录</button><button :disabled="!!maintenance||busy" @click="findSwitchSources">查找换源</button></div>
+            <div class="source-tools"><select v-model.number="cacheLimit" aria-label="缓存数量"><option :value="20">20 章</option><option :value="50">50 章</option><option :value="100">100 章</option></select><button :disabled="!!maintenance||busy" @click="downloadCache">缓存后续</button><button :disabled="!!maintenance||loadingChapter||paging" @click="clearCache">清理缓存</button></div>
+            <p v-if="maintenance" class="muted">{{maintenance}} <template v-if="maintenance==='查找换源'">{{switchChecked}}/{{switchTotal}}</template><template v-if="maintenance==='缓存章节'">{{cacheDone}}/{{cacheTotal}}</template> <button @click="stopMaintenance">取消</button></p>
+            <p v-if="maintenanceError" class="error">{{maintenanceError}}</p>
+            <div v-if="switchFor===book.id&&switchCandidates.length">
+              <small>同名同作者候选；选定后仍需确认章节身份</small>
+              <div v-for="r in switchCandidates" :key="r.sourceId+r.url" class="source-tools"><small>{{currentSource(r.sourceId)?.name}}</small><button :disabled="!!maintenance||busy" @click="changeSource(r)">换到此源</button></div>
+            </div>
+          </section>
           <div v-if="book" class="section-title">章节（{{book.chapters.length}}）</div>
           <button v-for="c in book?.chapters" :key="c.id" class="chapter-row" :class="{selected:c.id===chapter?.id}" @click="chooseBook(book!,c.id,false)">{{c.title}} <small v-if="c.text!==undefined">✓</small></button>
         </template>
         <template v-if="tab==='sources'">
-          <div class="section-title">书源 {{enabledCount}}/{{state.sources.length}} <button :disabled="busy" @click="sourceInput?.click()">＋ JSON</button></div>
+          <div class="section-title">书源 {{enabledCount}}/{{state.sources.length}} <button :disabled="busy||!!maintenance" @click="sourceInput?.click()">＋ JSON</button></div>
           <p class="muted">支持 CSS、XPath、JSONPath、净化、GET/POST 与 UTF-8/GBK 查询；不执行 JS。静态通过不代表实际站点可用。</p>
           <input v-model="sourceFilter" aria-label="筛选书源" placeholder="筛选书源名称／分组" style="width:100%">
           <div class="source-tools">
             <select v-model="sourceGroup" aria-label="书源分组"><option value="">全部分组</option><option v-for="g in groups" :key="g.id" :value="g.id">{{g.label}} ({{g.count}})</option></select>
             <select v-model="sourceState" aria-label="书源状态"><option value="all">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option><option value="unsupported">不兼容</option></select>
-            <button :disabled="!compatibleFiltered.length" @click="bulkEnable(true)">启用筛选 ({{compatibleFiltered.length}})</button>
-            <button :disabled="!compatibleFiltered.length" @click="bulkEnable(false)">停用筛选 ({{compatibleFiltered.length}})</button>
+            <button :disabled="!compatibleFiltered.length||!!maintenance" @click="bulkEnable(true)">启用筛选 ({{compatibleFiltered.length}})</button>
+            <button :disabled="!compatibleFiltered.length||!!maintenance" @click="bulkEnable(false)">停用筛选 ({{compatibleFiltered.length}})</button>
           </div>
           <div class="source-tools"><label>重复源 <select v-model="duplicatePolicy" aria-label="重复源导入策略"><option value="skip">跳过</option><option value="replace">更新</option></select></label><small>仅更改本地列表</small></div>
           <input v-model="testKeyword" aria-label="单源测试关键词" placeholder="单源测试关键词" style="width:100%">
           <div v-if="sourceTotalPages>1" class="section-title"><button :disabled="sourcePage<=1" @click="sourcePage--">上一页</button><small>{{sourcePage}} / {{sourceTotalPages}}</small><button :disabled="sourcePage>=sourceTotalPages" @click="sourcePage++">下一页</button></div>
           <article v-for="s in visibleSources" :key="s.id" class="source-row">
-            <div><label><input type="checkbox" v-model="s.enabled" :disabled="!!s.problems.length"> {{s.name}}</label><button @click="deleteSource(s)">×</button></div>
+            <div><label><input type="checkbox" v-model="s.enabled" :disabled="!!s.problems.length||!!maintenance"> {{s.name}}</label><button @click="deleteSource(s)">×</button></div>
             <small>{{s.group || '未分组'}} · {{s.origin}}</small>
             <div class="source-tools">
               <small v-if="s.health">最近搜索：{{s.health.outcome==='result'?'返回 '+s.health.count+' 条':s.health.outcome==='empty'?'无结果':'失败'}} · {{s.health.durationMs}}ms</small>
@@ -504,7 +623,7 @@ onUnmounted(() => {
     </div>
     <footer class="status"><span v-if="savingError" class="error">{{savingError}}</span><span v-else>{{status || 'Alt+← / → 切换章节 · Esc 恢复工作台'}}</span><span class="grow"></span><span v-if="book && screen==='reader'">{{progress}}% · {{chapterIndex+1}}/{{book.chapters.length}}</span></footer>
     <div v-if="showAbout" class="about-overlay" @click.self="showAbout=false">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.3 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.2.4 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>
