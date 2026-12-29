@@ -13,7 +13,8 @@ export function normalizeReaderSettings(value:Partial<ReaderSettings>):ReaderSet
     continuous:typeof value.continuous==='boolean'?value.continuous:defaults.continuous,
     shortcuts:typeof value.shortcuts==='boolean'?value.shortcuts:defaults.shortcuts,
     autoScrollSpeed:number(value.autoScrollSpeed,defaults.autoScrollSpeed,10,180),
-    sidebarWidth:number(value.sidebarWidth,defaults.sidebarWidth,220,520)
+    sidebarWidth:number(value.sidebarWidth,defaults.sidebarWidth,220,520),
+    phoneWidth:Math.round(number(value.phoneWidth,defaults.phoneWidth,320,560)),phoneHeight:Math.round(number(value.phoneHeight,defaults.phoneHeight,480,960))
   }
 }
 export function fontCss(font:ReaderFont):string{

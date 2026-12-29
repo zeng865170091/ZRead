@@ -18,11 +18,11 @@ export type ReaderTheme = 'dark'|'light'|'warm'
 export interface ReadingHistoryEntry {id:string;bookId:string;sourceId?:string;title:string;chapterTitle:string;position:Book['position'];openedAt:number}
 export interface State {
   version: 1; books: Book[]; sources: Source[]; activeBookId: string; history:ReadingHistoryEntry[];
-  settings: { layout: Layout; theme: ReaderTheme; fontSize: number; lineHeight: number; continuous: boolean; font:ReaderFont; readerWidth:number; shortcuts:boolean; autoScrollSpeed:number; sidebarWidth:number };
+  settings: { layout: Layout; theme: ReaderTheme; fontSize: number; lineHeight: number; continuous: boolean; font:ReaderFont; readerWidth:number; shortcuts:boolean; autoScrollSpeed:number; sidebarWidth:number; phoneWidth:number;phoneHeight:number };
 }
 export const initialState = (): State => ({
   version: 1, books: [], sources: [], activeBookId: '',history:[],
-  settings: { layout: 'workbench', theme: 'dark', fontSize: 17, lineHeight: 1.8, continuous: true, font:'mono',readerWidth:840,shortcuts:true,autoScrollSpeed:45,sidebarWidth:280 }
+  settings: { layout: 'workbench', theme: 'dark', fontSize: 17, lineHeight: 1.8, continuous: true, font:'mono',readerWidth:840,shortcuts:true,autoScrollSpeed:45,sidebarWidth:280,phoneWidth:390,phoneHeight:720 }
 })
 
 export function bookProgress(book: Book): number {

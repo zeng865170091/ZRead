@@ -66,3 +66,20 @@ button.primary{background:var(--accent);color:white}button.primary:hover:not(:di
 .chapter-controls{position:sticky;top:-8px;background:var(--panel);z-index:2;padding:2px 0 6px;border-bottom:1px solid var(--border)}
 .chapter-row{scroll-margin-top:115px}
 @media(max-width:760px){.chapter-controls{top:-5px}}
+/* Standard, reversible narrow portrait reader. No taskbar/window concealment. */
+.app.phone .top{flex-wrap:nowrap;min-height:36px;padding:4px 6px;gap:2px}
+.app.phone .top strong{margin-right:3px}
+.app.phone .top button{padding:4px 5px}
+.app.phone .top .grow{display:none}
+.app.phone .editor-toolbar{flex-wrap:wrap;gap:4px;padding:4px 6px}
+.app.phone .editor-toolbar .title{order:-1;flex-basis:100%;font-size:12px;min-width:0}
+.app.phone .editor-toolbar button{padding:3px 6px;font-size:12px}
+.app.phone .reader{padding:12px 14px}
+.app.phone .reader-chapter{max-width:100%;padding-bottom:16px}
+.app.phone .status{min-height:24px;font-size:11px;padding:3px 6px}
+.app.phone .status span:first-child{max-width:70%}
+.app.phone .settings-panel{gap:8px}
+.app.phone .about-overlay{padding:8px}
+.app.phone-preview{width:min(100%,var(--phone-width,390px));height:min(100%,var(--phone-height,720px));margin:auto;border:1px solid var(--border)}
+.app.phone-preview .about-overlay{position:absolute;inset:0}
+.app.phone-preview{position:relative}

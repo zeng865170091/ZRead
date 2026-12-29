@@ -6,6 +6,7 @@ import gplLicense from '../LICENSE?raw'
 import thirdParty from '../THIRD_PARTY_NOTICES.md?raw'
 const licenseTexts=import.meta.glob('../LICENSES/*.txt',{eager:true,query:'?raw',import:'default'}) as Record<string,string>
 const showAbout=ref(false),showSettings=ref(false),showBackup=ref(false)
+const phoneMode=ref(false),phoneBusy=ref(false),phonePreview=ref(false),phoneActual=ref<Size>();let phoneController:PhoneWindowController|undefined
 const updateInfo=ref<UpdateStatus>(),updateBusy=ref(false),updateMessage=ref('')
 const backupInput=ref<HTMLInputElement>(),backupPreview=ref<State>(),backupStatus=ref(''),backupBusy=ref(false)
 import { importTxt } from './local'
@@ -23,6 +24,7 @@ import {createBackup,sourceExport} from './backup'
 import {readBackupFile,downloadLocalJson} from './backupFile'
 import {bodySize,hasBody} from './bodyStore'
 import {checkUpdate,applyUpdate,type UpdateStatus} from './updater'
+import {nativePhoneWindow,PHONE_PRESETS,type PhoneWindowController,type Size} from './phoneWindow'
 import {CHAPTER_PAGE_SIZE,filteredChapters,pageCount,pageItems,pageForIndex,clampSidebar} from './workbench'
 import { matchesKnownBook, refreshDirectory, switchBookSource, cacheTargets, clearOnlineCache } from './bookMaintenance'
 import {makeBookmark,searchCachedText,type TextMatch} from './libraryTools'
@@ -359,12 +361,14 @@ async function chooseBook(b: Book, id?: string, keep = true,recordSession=true) 
     if (generation === selectionGeneration){loadingChapter.value = false;queueReading(b)}
   }
 }
-function showShelf() {
+async function showShelf() {
+  if(phoneMode.value&&!await exitPhone())return
   finishHistory();stopAutoScroll();selectionGeneration++
   screen.value = 'shelf'; loadingChapter.value = false; chapterError.value = '';paging.value=false;pagingError.value='';renderIndices.value=[]
   evictBodies();flushReading()
 }
 async function openWorkspace(nextTab: Tab) {
+  if(phoneMode.value&&!await exitPhone())return
   const b = book.value
   if(state.value.settings.layout!=='workbench'){state.value.settings.layout = 'workbench';persist()}
   screen.value = 'reader'; tab.value = nextTab
@@ -836,15 +840,58 @@ function deleteSource(src: Source) {
   state.value.sources = state.value.sources.filter(s => s.id !== src.id); persist()
 }
 async function setLayout(layout: Layout) {
+  if(phoneMode.value&&!await exitPhone())return
   const position=book.value?.position
   state.value.settings.layout = layout
   if(position)await restoreScroll(position)
   persist()
 }
+function requestedPhoneSize(){return {width:state.value.settings.phoneWidth,height:state.value.settings.phoneHeight}}
+async function enterPhone(){
+  if(phoneBusy.value||phoneMode.value||!book.value||loadingChapter.value||paging.value)return
+  const position=book.value.position,generation=selectionGeneration
+  phoneBusy.value=true;restoring=true;stopAutoScroll()
+  try{
+    phoneController??=nativePhoneWindow()
+    phonePreview.value=!phoneController
+    phoneActual.value=phoneController?await phoneController.enter(requestedPhoneSize()):requestedPhoneSize()
+    phoneMode.value=true
+    status.value='手机阅读 '+phoneActual.value.width+' × '+phoneActual.value.height+'，Esc 恢复窗口'
+    if(generation===selectionGeneration)await restoreScroll(position,generation)
+  }catch(e){
+    phoneMode.value=phoneController?.active===true
+    status.value='切换手机窗口失败：'+String(e instanceof Error?e.message:e)
+    if(generation===selectionGeneration)await restoreScroll(position,generation)
+  }finally{phoneBusy.value=false;restoring=false}
+}
+async function exitPhone():Promise<boolean>{
+  if(!phoneMode.value)return true
+  if(phoneBusy.value)return false
+  const position=book.value?.position,generation=selectionGeneration
+  phoneBusy.value=true;restoring=true;stopAutoScroll()
+  try{
+    await phoneController?.restore();phoneMode.value=false;phoneActual.value=undefined;phonePreview.value=false
+    if(position&&generation===selectionGeneration)await restoreScroll(position,generation)
+    status.value='已恢复原窗口';return true
+  }catch(e){status.value='恢复窗口失败，可重试：'+String(e instanceof Error?e.message:e);return false}
+  finally{phoneBusy.value=false;restoring=false}
+}
+async function resizePhone(){
+  if(!phoneMode.value||phoneBusy.value)return
+  const position=book.value?.position,generation=selectionGeneration
+  phoneBusy.value=true;restoring=true;stopAutoScroll()
+  try{
+    phoneActual.value=phoneController?await phoneController.resize(requestedPhoneSize()):requestedPhoneSize()
+    status.value='手机阅读 '+phoneActual.value.width+' × '+phoneActual.value.height
+    if(position&&generation===selectionGeneration)await restoreScroll(position,generation)
+  }catch(e){status.value='调整手机尺寸失败：'+String(e instanceof Error?e.message:e)}
+  finally{phoneBusy.value=false;restoring=false}
+}
 async function changeSettings(patch:Partial<ReaderSettings>){
   const position=book.value?.position
   state.value.settings=normalizeReaderSettings({...state.value.settings,...patch})
-  if(position&&screen.value==='reader')await restoreScroll(position)
+  if(phoneMode.value&&(patch.phoneWidth!==undefined||patch.phoneHeight!==undefined))await resizePhone()
+  else if(position&&screen.value==='reader')await restoreScroll(position)
   persist()
 }
 function pageScroll(direction:1|-1){
@@ -864,6 +911,8 @@ function keyboard(e: KeyboardEvent) {
   if(showBackup.value){if(e.key==='Escape'&&!backupBusy.value)showBackup.value=false;return}
   if(e.key==='Escape'&&editingSource.value){e.preventDefault();editingSource.value=false;return}
   if(e.key==='Escape'&&showSettings.value){e.preventDefault();showSettings.value=false;return}
+  if(e.key==='Escape'&&phoneMode.value){e.preventDefault();void exitPhone();return}
+  if(phoneBusy.value)return
   if(e.key==='Escape'&&state.value.settings.layout!=='workbench'){void setLayout('workbench');return}
   if(t?.matches('input,textarea,select,[contenteditable="true"]')||!state.value.settings.shortcuts)return
   if(e.ctrlKey&&!e.altKey&&e.key.toLowerCase()==='f'){e.preventDefault();void openWorkspace('find').then(()=>nextTick()).then(()=>findInput.value?.focus());return}
@@ -887,22 +936,24 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <main :class="['app', state.settings.theme, state.settings.layout]" :style="{'--sidebar-width':(sidebarPreview??state.settings.sidebarWidth)+'px'}">
+  <main :class="['app',state.settings.theme,phoneMode?'phone':state.settings.layout,{'phone-preview':phoneMode&&phonePreview}]" :style="{'--sidebar-width':(sidebarPreview??state.settings.sidebarWidth)+'px','--phone-width':(phoneActual?.width??state.settings.phoneWidth)+'px','--phone-height':(phoneActual?.height??state.settings.phoneHeight)+'px'}">
     <header class="top">
       <strong>ZRead</strong>
-      <button @click="showShelf" :class="{selected:screen==='shelf'}" :disabled="!ready">书架</button>
+      <button @click="showShelf" :class="{selected:screen==='shelf'}" :disabled="!ready||phoneBusy">书架</button>
       <button v-if="screen==='shelf'" :disabled="!ready" @click="openWorkspace('library')">阅读工作台</button>
-      <template v-else>
-        <button @click="setLayout('workbench')" :class="{selected:state.settings.layout==='workbench'}">工作台</button>
-        <button @click="setLayout('compact')" :class="{selected:state.settings.layout==='compact'}">精简</button>
-        <button @click="setLayout('line')" :class="{selected:state.settings.layout==='line'}">单行</button>
+      <template v-else-if="!phoneMode">
+        <button :disabled="phoneBusy" @click="setLayout('workbench')" :class="{selected:state.settings.layout==='workbench'}">工作台</button>
+        <button :disabled="phoneBusy" @click="setLayout('compact')" :class="{selected:state.settings.layout==='compact'}">精简</button>
+        <button :disabled="phoneBusy" @click="setLayout('line')" :class="{selected:state.settings.layout==='line'}">单行</button>
+        <button :disabled="!book||phoneBusy||loadingChapter||paging" @click="enterPhone">手机阅读</button>
       </template>
+      <button v-else :disabled="phoneBusy" @click="exitPhone">恢复窗口</button>
       <span class="grow"></span>
-      <button @click="changeSettings({theme:state.settings.theme==='dark'?'light':'dark'})">主题</button>
-      <button @click="stopAutoScroll();showSettings=true">阅读设置</button>
-      <button @click="persist" :disabled="!ready">保存</button>
-      <button :disabled="!ready||editorBusy()||loadingChapter||paging" @click="openBackup">备份</button>
-      <button @click="stopAutoScroll();showAbout=true">关于</button>
+      <button v-if="!phoneMode" @click="changeSettings({theme:state.settings.theme==='dark'?'light':'dark'})">主题</button>
+      <button :disabled="phoneBusy" @click="stopAutoScroll();showSettings=true">阅读设置</button>
+      <button v-if="!phoneMode" @click="persist" :disabled="!ready">保存</button>
+      <button v-if="!phoneMode" :disabled="!ready||editorBusy()||loadingChapter||paging" @click="openBackup">备份</button>
+      <button v-if="!phoneMode" @click="stopAutoScroll();showAbout=true">关于</button>
     </header>
     <p v-if="fatal" class="banner error">{{fatal}}</p>
     <p v-else-if="!ready" class="banner">正在读取本地数据…</p>
@@ -910,13 +961,13 @@ onUnmounted(() => {
       :busy="busy" :source-count="state.sources.length" :history="state.history" @history-open="openHistory" @history-clear="clearHistory" @open="openFromShelf" @remove="deleteBook"
       @import="fileInput?.click()" @group="setBookGroup" @sources="openWorkspace('sources')" @search="openWorkspace('search')" />
     <div v-else class="workarea">
-      <nav v-if="state.settings.layout==='workbench'" class="activity">
+      <nav v-if="!phoneMode&&state.settings.layout==='workbench'" class="activity">
         <button @click="tab='library'" :class="{selected:tab==='library'}" title="书籍与章节">📚</button>
         <button @click="tab='sources'" :class="{selected:tab==='sources'}" title="书源">⌘</button>
         <button @click="tab='search'" :class="{selected:tab==='search'}" title="搜索">⌕</button>
         <button @click="tab='find'" :class="{selected:tab==='find'}" title="书签与正文检索">☆</button>
       </nav>
-      <aside v-if="state.settings.layout==='workbench'" class="sidebar">
+      <aside v-if="!phoneMode&&state.settings.layout==='workbench'" class="sidebar">
         <template v-if="tab==='library'">
           <div class="section-title">书籍与章节 <button :disabled="busy" @click="fileInput?.click()">＋ TXT/EPUB</button></div>
           <div v-if="!state.books.length" class="muted">导入本地 TXT/EPUB 或搜索在线书籍。</div>
@@ -1014,16 +1065,16 @@ onUnmounted(() => {
           </template>
         </template>
       </aside>
-      <div v-if="state.settings.layout==='workbench'" class="sidebar-resize" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" :aria-valuenow="sidebarPreview??state.settings.sidebarWidth" aria-valuemin="220" aria-valuemax="520" tabindex="0" @pointerdown="startSidebarResize" @pointermove="moveSidebarResize" @pointerup="finishSidebarResize" @pointercancel="finishSidebarResize" @keydown="keyboardSidebar"></div>
+      <div v-if="!phoneMode&&state.settings.layout==='workbench'" class="sidebar-resize" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" :aria-valuenow="sidebarPreview??state.settings.sidebarWidth" aria-valuemin="220" aria-valuemax="520" tabindex="0" @pointerdown="startSidebarResize" @pointermove="moveSidebarResize" @pointerup="finishSidebarResize" @pointercancel="finishSidebarResize" @keydown="keyboardSidebar"></div>
       <section class="editor">
         <div class="editor-toolbar">
           <button @click="move(-1)" :disabled="chapterIndex<=0">‹ 上一章</button>
           <span class="title">{{book?.title || '未打开书籍'}}<template v-if="chapter"> / {{chapter.title}}</template></span>
           <button @click="move(1)" :disabled="!book || chapterIndex>=book.chapters.length-1">下一章 ›</button>
           <button :disabled="!book||loadingChapter" @click="toggleAutoScroll">{{autoScrolling?'暂停滚屏':'自动滚屏'}}</button>
-          <button v-if="state.settings.layout==='workbench'" :disabled="!book||loadingChapter" title="添加当前书签" @click="tab='find';addBookmark()">☆</button>
-          <label v-if="state.settings.layout==='workbench'"><input type="checkbox" :checked="state.settings.continuous" @change="toggleContinuous"> 连续阅读</label>
-          <label v-if="state.settings.layout==='workbench'">字号 <input type="number" min="12" max="36" :value="state.settings.fontSize" @change="changeSettings({fontSize:Number(($event.target as HTMLInputElement).value)})"></label>
+          <button v-if="phoneMode||state.settings.layout==='workbench'" :disabled="!book||loadingChapter" title="添加当前书签" @click="tab='find';addBookmark()">☆</button>
+          <label v-if="!phoneMode&&state.settings.layout==='workbench'"><input type="checkbox" :checked="state.settings.continuous" @change="toggleContinuous"> 连续阅读</label>
+          <label v-if="!phoneMode&&state.settings.layout==='workbench'">字号 <input type="number" min="12" max="36" :value="state.settings.fontSize" @change="changeSettings({fontSize:Number(($event.target as HTMLInputElement).value)})"></label>
         </div>
         <div ref="reader" class="reader" :style="readerStyle" tabindex="0" @scroll="onScroll" @wheel.passive="onReaderWheel">
           <div v-if="loadingChapter" class="empty">载入章节…</div>
@@ -1069,16 +1120,20 @@ onUnmounted(() => {
         <label>字体 <select :value="state.settings.font" @change="changeSettings({font:($event.target as HTMLSelectElement).value as ReaderSettings['font']})"><option value="mono">等宽／工作台</option><option value="sans">无衬线</option><option value="serif">衬线</option></select></label>
         <label>字号 <input aria-label="设置字号" type="number" min="12" max="36" :value="state.settings.fontSize" @change="changeSettings({fontSize:Number(($event.target as HTMLInputElement).value)})"></label>
         <label>行距 <input aria-label="设置行距" type="number" min="1.2" max="2.8" step=".1" :value="state.settings.lineHeight" @change="changeSettings({lineHeight:Number(($event.target as HTMLInputElement).value)})"></label>
-        <label>侧栏宽度 <input aria-label="设置侧栏宽度" type="number" min="220" max="520" step="20" :value="state.settings.sidebarWidth" @change="changeSettings({sidebarWidth:Number(($event.target as HTMLInputElement).value)})"></label>
-        <label>正文宽度 <input aria-label="设置正文宽度" type="number" min="480" max="1400" step="40" :value="state.settings.readerWidth" @change="changeSettings({readerWidth:Number(($event.target as HTMLInputElement).value)})"></label>
+        <label v-if="!phoneMode">侧栏宽度 <input aria-label="设置侧栏宽度" type="number" min="220" max="520" step="20" :value="state.settings.sidebarWidth" @change="changeSettings({sidebarWidth:Number(($event.target as HTMLInputElement).value)})"></label>
+        <label v-if="!phoneMode">正文宽度 <input aria-label="设置正文宽度" type="number" min="480" max="1400" step="40" :value="state.settings.readerWidth" @change="changeSettings({readerWidth:Number(($event.target as HTMLInputElement).value)})"></label>
+        <div class="section-title">手机阅读窗口（逻辑像素）</div>
+        <div class="source-tools phone-presets"><button v-for="size in PHONE_PRESETS" :key="size.width" :disabled="phoneBusy" @click="changeSettings({phoneWidth:size.width,phoneHeight:size.height})">{{size.width}} × {{size.height}}</button></div>
+        <label>窗口宽度 <input aria-label="手机窗口宽度" type="number" min="320" max="560" step="10" :disabled="phoneBusy" :value="state.settings.phoneWidth" @change="changeSettings({phoneWidth:Number(($event.target as HTMLInputElement).value)})"></label>
+        <label>窗口高度 <input aria-label="手机窗口高度" type="number" min="480" max="960" step="20" :disabled="phoneBusy" :value="state.settings.phoneHeight" @change="changeSettings({phoneHeight:Number(($event.target as HTMLInputElement).value)})"></label>
         <label>自动滚屏速度(px/s) <input aria-label="滚屏速度" type="number" min="10" max="180" step="5" :value="state.settings.autoScrollSpeed" @change="changeSettings({autoScrollSpeed:Number(($event.target as HTMLInputElement).value)})"></label>
         <label><input type="checkbox" :checked="state.settings.shortcuts" @change="changeSettings({shortcuts:($event.target as HTMLInputElement).checked})"> 启用应用内阅读快捷键</label>
-        <p class="muted">Alt+←/→ 切章；PageUp/PageDown 滚动；Ctrl+F 检索；Ctrl+B 切换精简阅读；Esc 恢复。仅应用内生效。</p>
-        <button @click="changeSettings({fontSize:17,lineHeight:1.8,readerWidth:840,font:'mono',theme:'dark',shortcuts:true,autoScrollSpeed:45,sidebarWidth:280})">恢复默认排版</button>
+        <p class="muted">Alt+←/→ 切章；PageUp/PageDown 滚动；Ctrl+F 检索；Ctrl+B 切换精简阅读；Esc 恢复精简或手机窗口。仅应用内生效。</p>
+        <button @click="changeSettings({fontSize:17,lineHeight:1.8,readerWidth:840,font:'mono',theme:'dark',shortcuts:true,autoScrollSpeed:45,sidebarWidth:280,phoneWidth:390,phoneHeight:720})">恢复默认排版</button>
       </section>
     </div>
     <div v-if="showAbout" class="about-overlay" @click.self="!updateBusy&&(showAbout=false)">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.5 · GPL-3.0 <button :disabled="updateBusy" @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.6 · GPL-3.0 <button :disabled="updateBusy" @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <div class="section-title">免安装在线更新</div>
         <div class="source-tools"><button :disabled="updateBusy" @click="inspectUpdate">检查更新</button><button v-if="updateInfo?.status==='available'" :disabled="updateBusy||editorBusy()" @click="installUpdate">下载并更新 {{updateInfo.version}}</button></div>

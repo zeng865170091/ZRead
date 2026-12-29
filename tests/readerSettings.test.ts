@@ -3,7 +3,7 @@ import {normalizeReaderSettings,fontCss} from '../src/readerSettings'
 describe('reader settings',()=>{
  it('migrates older settings with sane defaults',()=>{
   const s=normalizeReaderSettings({layout:'compact',theme:'light',fontSize:21,lineHeight:2,continuous:false})
-  expect(s).toEqual({layout:'compact',theme:'light',fontSize:21,lineHeight:2,continuous:false,font:'mono',readerWidth:840,shortcuts:true,autoScrollSpeed:45,sidebarWidth:280})
+  expect(s).toEqual({layout:'compact',theme:'light',fontSize:21,lineHeight:2,continuous:false,font:'mono',readerWidth:840,shortcuts:true,autoScrollSpeed:45,sidebarWidth:280,phoneWidth:390,phoneHeight:720})
  })
  it('clamps invalid values and recognizes ordinary options',()=>{
   const s=normalizeReaderSettings({fontSize:999,lineHeight:NaN,readerWidth:0,font:'serif',theme:'warm',shortcuts:false})
