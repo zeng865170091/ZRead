@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { initialState, bookProgress, type Book, type SearchResult, type Source, type Layout, type Bookmark, type ReadingHistoryEntry } from './models'
+import { initialState, bookProgress, type Book, type SearchResult, type Source, type Layout, type Bookmark, type ReadingHistoryEntry, type State } from './models'
 import BookShelf from './BookShelf.vue'
 import gplLicense from '../LICENSE?raw'
 import thirdParty from '../THIRD_PARTY_NOTICES.md?raw'
 const licenseTexts=import.meta.glob('../LICENSES/*.txt',{eager:true,query:'?raw',import:'default'}) as Record<string,string>
-const showAbout=ref(false),showSettings=ref(false)
+const showAbout=ref(false),showSettings=ref(false),showBackup=ref(false)
+const backupInput=ref<HTMLInputElement>(),backupPreview=ref<State>(),backupStatus=ref(''),backupBusy=ref(false)
 import { importTxt } from './local'
 import {importEpub} from './epub'
 import { searchSource, searchSourcePages, openOnlineBook, loadChapter, recheckSource, sourceHasPureScript } from './sources'
@@ -17,6 +18,8 @@ import { loadState, saveState, saveReadingProgress, fetchHtml } from './storage'
 import {readingProgress,type ReadingProgress} from './readingProgress'
 import {parseEditedSource,sourceEditorText,newSourceTemplate,diagnoseSource} from './sourceEditor'
 import {makeHistory,addHistory,canOpenHistory,updateHistory,captureTextOffset,scrollToTextOffset,autoScrollDelta} from './readingExperience'
+import {createBackup,sourceExport} from './backup'
+import {readBackupFile,downloadLocalJson} from './backupFile'
 import { matchesKnownBook, refreshDirectory, switchBookSource, cacheTargets, clearOnlineCache } from './bookMaintenance'
 import {makeBookmark,searchCachedText,type TextMatch} from './libraryTools'
 import {normalizeReaderSettings,fontCss,type ReaderSettings} from './readerSettings'
@@ -92,7 +95,7 @@ function scheduleFullSave(){
   saveTimer=setTimeout(persist,800)
 }
 function queueReading(b:Book){
-  if(!ready.value||book.value!==b)return
+  if(!ready.value||book.value!==b||backupBusy.value)return
   // Reinsert to keep last-active ordering across rapid book switches.
   pendingReadings.delete(b.id);pendingReadings.set(b.id,readingProgress(b))
   if(!progressTimer)progressTimer=setTimeout(()=>{progressTimer=undefined;if(!writing)void drainWrites()},400)
@@ -311,7 +314,7 @@ function move(delta: number) {
   if (b && next) void chooseBook(b, next.id, false)
 }
 function onScroll() {
-  if (restoring || loadingChapter.value || !reader.value || !book.value || chapterError.value) return
+  if (backupBusy.value || restoring || loadingChapter.value || !reader.value || !book.value || chapterError.value) return
   const target=reader.value,b=book.value
   const position=locateReadingPosition(readMetrics(),target.scrollTop+8)
   if(position){
@@ -432,6 +435,53 @@ function togglePureScript(source:Source){
   status.value=allow?'已允许此书源的纯 JS；若静态检查通过，可手动启用书源':'已撤回此书源的 JS 权限'
   persist()
 }
+
+function openBackup(){
+  if(editorBusy()||loadingChapter.value||paging.value)return
+  stopAutoScroll();backupStatus.value='';backupPreview.value=undefined;showBackup.value=true
+}
+function exportFullBackup(){
+  if(backupBusy.value)return
+  try{
+    const current=book.value
+    const snapshot={...state.value,history:current&&activeHistoryId?updateHistory(state.value.history,activeHistoryId,current):state.value.history}
+    downloadLocalJson('ZRead-backup-'+new Date().toISOString().slice(0,10)+'.json',createBackup(snapshot))
+    backupStatus.value='已发起本地备份文件下载，请检查保存位置。'
+  }catch(e){backupStatus.value=String(e instanceof Error?e.message:e)}
+}
+function exportSources(){
+  if(backupBusy.value)return
+  try{downloadLocalJson('ZRead-sources-'+new Date().toISOString().slice(0,10)+'.json',sourceExport(state.value.sources));backupStatus.value='已发起本地书源 JSON 下载。'}
+  catch(e){backupStatus.value=String(e)}
+}
+async function previewBackup(event:Event){
+  const input=event.target as HTMLInputElement,file=input.files?.[0];input.value=''
+  if(!file||backupBusy.value)return
+  backupBusy.value=true;backupPreview.value=undefined;backupStatus.value='正在后台验证备份…'
+  try{backupPreview.value=await readBackupFile(file);backupStatus.value='结构与容量验证通过，尚未替换当前数据。'}
+  catch(e){backupStatus.value=String(e instanceof Error?e.message:e)}
+  finally{backupBusy.value=false}
+}
+async function restoreBackup(){
+  const candidate=backupPreview.value
+  if(!candidate||backupBusy.value||editorBusy()||loadingChapter.value||paging.value||pendingChapterLoads.size)return
+  if(!window.confirm('恢复将完整替换当前书架、书源、进度与历史。确认已保存当前备份？（不会修改原始 TXT/EPUB 文件）'))return
+  stopAutoScroll();backupBusy.value=true
+  try{
+    // Drain older mutations before replacing the durable state. Leave the
+    // live Vue state intact if the replacement transaction fails.
+    persist()
+    for(let i=0;writing&&i<100;i++)await new Promise(resolve=>setTimeout(resolve,100))
+    if(writing||snapshotFailed||savingError.value)throw new Error('当前数据尚未安全保存，取消恢复')
+    await saveState(JSON.stringify(candidate))
+    selectionGeneration++;searchGeneration++;maintenanceGeneration++;textGeneration++
+    pendingReadings.clear();activeHistoryId='';switchCandidates.value=[];switchFor.value='';diagnosticResults.value=[];diagnosticSourceId.value=''
+    state.value=candidate;screen.value='shelf';tab.value='library';renderIndices.value=[];results.value=[];textMatches.value=[];chapterError.value='';pagingError.value=''
+    backupPreview.value=undefined;backupStatus.value='恢复成功，原书源 JS 授权已清除，须重新确认。';status.value='已恢复备份'
+  }catch(e){backupStatus.value=String(e instanceof Error?e.message:e)}
+  finally{backupBusy.value=false}
+}
+
 function editorBusy(){return !!testingSourceId.value||searching.value||!!maintenance.value||busy.value}
 function openSourceEditor(source?:Source){
   if(editorBusy())return
@@ -698,6 +748,7 @@ function pageScroll(direction:1|-1){
 function keyboard(e: KeyboardEvent) {
   const t = e.target as HTMLElement | null
   if(screen.value!=='reader')return
+  if(showBackup.value){if(e.key==='Escape'&&!backupBusy.value)showBackup.value=false;return}
   if(e.key==='Escape'&&editingSource.value){e.preventDefault();editingSource.value=false;return}
   if(e.key==='Escape'&&showSettings.value){e.preventDefault();showSettings.value=false;return}
   if(e.key==='Escape'&&state.value.settings.layout!=='workbench'){void setLayout('workbench');return}
@@ -737,6 +788,7 @@ onUnmounted(() => {
       <button @click="changeSettings({theme:state.settings.theme==='dark'?'light':'dark'})">主题</button>
       <button @click="stopAutoScroll();showSettings=true">阅读设置</button>
       <button @click="persist" :disabled="!ready">保存</button>
+      <button :disabled="!ready||editorBusy()||loadingChapter||paging" @click="openBackup">备份</button>
       <button @click="showAbout=true">关于</button>
     </header>
     <p v-if="fatal" class="banner error">{{fatal}}</p>
@@ -868,7 +920,19 @@ onUnmounted(() => {
       </section>
     </div>
     <footer class="status"><span v-if="savingError" class="error">{{savingError}}</span><span v-else>{{status || 'Alt+← / → 切章 · Ctrl+B 切换精简 · Ctrl+F 检索 · Esc 恢复'}}</span><span class="grow"></span><span v-if="book && screen==='reader'">{{progress}}% · {{chapterIndex+1}}/{{book.chapters.length}}</span></footer>
-    <div v-if="editingSource" class="about-overlay" @click.self="editingSource=false">
+    <div v-if="showBackup" class="about-overlay" @click.self="!backupBusy&&(showBackup=false)">
+      <section class="about-panel" role="dialog" aria-label="本地备份恢复">
+        <div class="section-title">本地备份与恢复 <button :disabled="backupBusy" @click="showBackup=false">关闭 ×</button></div>
+        <p>备份包含书架、正文/在线已缓存内容、书源、书签、历史与设置。文件仅保存在本地，可能含个人阅读和源配置信息，请妥善保管。</p>
+        <div class="source-tools"><button :disabled="backupBusy" @click="exportFullBackup">导出完整备份</button><button :disabled="backupBusy" @click="exportSources">导出书源 JSON</button><button :disabled="backupBusy" @click="backupInput?.click()">选择备份文件</button></div>
+        <p>{{backupStatus}}</p>
+        <div v-if="backupPreview">
+          <p>备份包含 {{backupPreview.books.length}} 本书、{{backupPreview.sources.length}} 个书源、{{backupPreview.history.length}} 条历史。恢复会替换当前数据并撤销 JS 授权。</p>
+          <button :disabled="backupBusy" @click="restoreBackup">确认恢复</button>
+        </div>
+      </section>
+    </div>
+    <div v-if="editingSource"  class="about-overlay" @click.self="editingSource=false">
       <section class="about-panel source-editor" role="dialog" aria-label="书源编辑器">
         <div class="section-title">书源编辑器 <button @click="editingSource=false">关闭 ×</button></div>
         <p class="muted">修改本地 Legado JSON（含名称、分组及规则）。检查不发送网络请求；不支持的规则保存后禁用。</p>
@@ -892,14 +956,15 @@ onUnmounted(() => {
       </section>
     </div>
     <div v-if="showAbout"  class="about-overlay" @click.self="showAbout=false">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.1 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.2 · GPL-3.0 <button @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>
         <details v-for="(content,path) in licenseTexts" :key="path"><summary>{{path.split('/').pop()}}</summary><pre>{{content}}</pre></details>
       </section>
     </div>
-    <input ref="fileInput" type="file" accept=".txt,.epub,text/plain,application/epub+zip" multiple hidden @change="addTxt">
-    <input ref="sourceInput" type="file" accept=".json,application/json" multiple hidden @change="addSources">
+    <input ref="fileInput" aria-label="本地书籍文件" type="file" accept=".txt,.epub,text/plain,application/epub+zip" multiple hidden @change="addTxt">
+    <input ref="backupInput" aria-label="备份文件" type="file" accept=".json,application/json" hidden @change="previewBackup">
+    <input ref="sourceInput" aria-label="书源文件" type="file" accept=".json,application/json" multiple hidden @change="addSources">
   </main>
 </template>
