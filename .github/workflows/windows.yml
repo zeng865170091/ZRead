@@ -1,4 +1,4 @@
-name: Windows MVP (EXE)
+name: Windows CI (EXE on request)
 on:
   push:
     branches: [main, 'dev/**']
@@ -22,8 +22,11 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: cargo test --manifest-path src-tauri/Cargo.toml
-      - run: npm run tauri -- build --no-bundle
+      - name: Build standalone EXE on request
+        if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[build-exe]')) }}
+        run: npm run tauri -- build --no-bundle
       - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[build-exe]')) }}
         with:
           name: ZRead-Windows-x64-EXE
           path: src-tauri/target/release/zread.exe

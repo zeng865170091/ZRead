@@ -35,7 +35,7 @@ npm run tauri -- build --no-bundle
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-开发阶段只交付免安装的 `zread.exe`。GitHub Actions 执行前端测试、类型检查、Rust 测试和免安装构建，产物 `ZRead-Windows-x64-EXE` 解压后直接运行（系统需要 WebView2）；更新时先退出旧程序，再覆盖 EXE，无需卸载。应用标识与 SQLite 数据目录保持不变，书架、书源及阅读进度不会因替换 EXE 而被主动清除。正式版本再规划签名与在线更新。Windows 实际交互及真实书源仍需验收。数据库为基础快照方案，总数据上限 64 MiB；后续会拆分章节缓存和元数据。
+开发阶段只交付免安装的 `zread.exe`。普通开发分支推送只运行前端测试、类型检查和 Rust 测试；仅在用户明确要求时以 workflow_dispatch 或 `[build-exe]` 标记触发免安装构建。产物 `ZRead-Windows-x64-EXE` 解压后直接运行（系统需要 WebView2）；更新时先退出旧程序，再覆盖 EXE，无需卸载。应用标识与 SQLite 数据目录保持不变，书架、书源及阅读进度不会因替换 EXE 而被主动清除。正式版本再规划签名与在线更新。Windows 实际交互及真实书源仍需验收。数据库为基础快照方案，总数据上限 64 MiB；后续会拆分章节缓存和元数据。
 
 ## 设计参考与许可
 
