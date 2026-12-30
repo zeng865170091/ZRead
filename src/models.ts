@@ -25,8 +25,24 @@ export const initialState = (): State => ({
   settings: { layout: 'workbench', theme: 'dark', fontSize: 17, lineHeight: 1.8, continuous: true, font:'mono',readerWidth:840,shortcuts:true,autoScrollSpeed:45,sidebarWidth:280,phoneWidth:390,phoneHeight:720,systemFont:"",phoneMinimal:true,paragraphSpacing:0,pageMargin:24,customColors:false,readerForeground:"#d4d4d4",readerBackground:"#1e1e1e" }
 })
 
+const chapterIndexCache=new WeakMap<Chapter[],{length:number;indices:Map<string,number>}>()
+/** Chapter arrays are replaced on directory changes. Guard in-place edits too. */
+export function chapterIndexOf(book:Pick<Book,'chapters'>,id:string):number{
+  const list=book.chapters
+  let cached=chapterIndexCache.get(list),index=cached?.indices.get(id)
+  if(cached?.length===list.length&&index!==undefined&&list[index]?.id===id)return index
+  if(cached?.length===list.length&&index===undefined){
+    // An in-place rename could introduce an ID not recorded in the cache.
+    const found=list.findIndex(c=>c.id===id)
+    if(found<0)return -1
+  }
+  const indices=new Map<string,number>()
+  list.forEach((c,i)=>{if(!indices.has(c.id))indices.set(c.id,i)})
+  cached={length:list.length,indices};chapterIndexCache.set(list,cached)
+  return indices.get(id)??-1
+}
 export function bookProgress(book: Book): number {
-  const index = book.chapters.findIndex(c => c.id === book.position.chapterId)
+  const index = chapterIndexOf(book,book.position.chapterId)
   if (index < 0 || !book.chapters.length) return 0
   const ratio = Number.isFinite(book.position.ratio) ? Math.max(0, Math.min(1, book.position.ratio)) : 0
   return Math.max(0, Math.min(100, Math.round((index + ratio) / book.chapters.length * 100)))

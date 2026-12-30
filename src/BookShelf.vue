@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { bookProgress, recentBooks, type Book,type ReadingHistoryEntry } from './models'
+import { bookProgress, recentBooks, chapterIndexOf, type Book,type ReadingHistoryEntry } from './models'
 const props = defineProps<{ books: Book[]; activeBookId: string; busy: boolean; sourceCount: number;history:ReadingHistoryEntry[] }>()
 import {canOpenHistory} from './readingExperience'
 import {SHELF_PAGE_SIZE,pageCount,pageItems} from './workbench'
@@ -20,7 +20,7 @@ const shelfPage=ref(1),shelfPages=computed(()=>pageCount(visible.value.length,SH
 const pagedBooks=computed(()=>pageItems(visible.value,shelfPage.value,SHELF_PAGE_SIZE))
 watch([filter,group,sort],()=>{shelfPage.value=1})
 watch(shelfPages,max=>{shelfPage.value=Math.min(max,shelfPage.value)})
-const chapterTitle = (b: Book) => b.chapters.find(c => c.id === b.position.chapterId)?.title ?? '尚未阅读'
+const chapterTitle = (b: Book) => b.chapters[chapterIndexOf(b,b.position.chapterId)]?.title ?? '尚未阅读'
 const lastRead = (b: Book) => b.lastReadAt ? new Date(b.lastReadAt).toLocaleString('zh-CN', { year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit' }) : ''
 </script>
 

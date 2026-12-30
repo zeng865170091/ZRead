@@ -1,5 +1,5 @@
 import {invoke,isTauri} from '@tauri-apps/api/core'
-export interface UpdateStatus {status:'disabled'|'unavailable'|'current'|'available';message:string;version?:string;sha256?:string;size?:number}
+export interface UpdateStatus {status:'disabled'|'unavailable'|'current'|'available';message:string;version?:string;sha256?:string;size?:number;keyFingerprint?:string}
 export async function checkUpdate():Promise<UpdateStatus>{
   if(!isTauri())return {status:'disabled',message:'浏览器预览不执行 EXE 更新，请在 Windows 免安装程序中使用。'}
   return invoke<UpdateStatus>('check_update')

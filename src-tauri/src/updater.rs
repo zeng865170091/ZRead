@@ -26,6 +26,7 @@ fn canonical(m:&Manifest)->String{
 fn lower_hex(value:&str,len:usize)->bool{
     value.len()==len&&value.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
 }
+fn key_fingerprint(key:&VerifyingKey)->String{ hex::encode(Sha256::digest(key.as_bytes())) }
 fn key_from_hex(value:&str)->Result<VerifyingKey,String>{
     if !lower_hex(value,64){return Err("更新公钥格式错误".into())}
     let raw:[u8;32]=hex::decode(value).map_err(|e|e.to_string())?.try_into().map_err(|_|"更新公钥长度错误")?;
@@ -85,11 +86,12 @@ async fn fetch_manifest(key:&VerifyingKey)->Result<Option<(Manifest,Vec<u8>)>,St
 pub async fn check_update()->Result<Value,String>{
     if !cfg!(windows){return Ok(json!({"status":"disabled","message":"在线免安装更新仅支持 Windows"}))}
     let Some(key)=configured_key()? else{return Ok(json!({"status":"disabled","message":"此程序未配置正式更新签名公钥，在线更新尚未启用"}))};
-    let Some((m,_))=fetch_manifest(&key).await? else{return Ok(json!({"status":"unavailable","message":"仓库尚无签名正式版"}))};
+    let fingerprint=key_fingerprint(&key);
+    let Some((m,_))=fetch_manifest(&key).await? else{return Ok(json!({"status":"unavailable","message":"仓库尚无签名正式版","keyFingerprint":fingerprint}))};
     if version_tuple(&m.version)?<=version_tuple(CURRENT)?{
-        return Ok(json!({"status":"current","version":CURRENT,"message":"当前版本不低于最新签名发布"}))
+        return Ok(json!({"status":"current","version":CURRENT,"message":"当前版本不低于最新签名发布","keyFingerprint":fingerprint}))
     }
-    Ok(json!({"status":"available","version":m.version,"sha256":m.sha256,"size":m.size,"message":"发现经过签名验证的新版本"}))
+    Ok(json!({"status":"available","version":m.version,"sha256":m.sha256,"size":m.size,"message":"发现经过签名验证的新版本","keyFingerprint":fingerprint}))
 }
 fn verify_reader(mut reader:impl Read,m:&Manifest)->Result<(),String>{
     let mut sha=Sha256::new();let mut total=0u64;let mut buffer=[0u8;65536];
@@ -145,18 +147,24 @@ pub async fn apply_update(app:tauri::AppHandle,expected_version:String,expected_
     let pid=std::process::id();
     let stage=stage_folder(parent,pid)?;
     let candidate=stage.join("zread.exe");
-    if let Err(error)=download_verified(&m,&candidate).await{
-        let _=fs::remove_file(&candidate);let _=fs::remove_dir(&stage);return Err(error)
-    }
     let manifest_path=stage.join("manifest.json");
-    let mut mf=OpenOptions::new().write(true).create_new(true).open(&manifest_path).map_err(|e|e.to_string())?;
-    mf.write_all(&bytes).and_then(|_|mf.sync_all()).map_err(|e|e.to_string())?;drop(mf);
-    // Keep a read/share-read-only handle during CreateProcess to prevent
-    // replacement or modification of the verified helper before it launches.
-    let mut guard=OpenOptions::new().read(true).share_mode(1).open(&candidate).map_err(|e|e.to_string())?;
-    verify_reader(&mut guard,&m)?;
-    std::process::Command::new(&candidate).arg("--zread-apply-update").arg(pid.to_string()).current_dir(&stage).spawn().map_err(|e|format!("无法启动已验签更新器：{e}"))?;
-    drop(guard);
+    let launch_result:Result<(),String>=async{
+        download_verified(&m,&candidate).await?;
+        let mut mf=OpenOptions::new().write(true).create_new(true).open(&manifest_path).map_err(|e|e.to_string())?;
+        mf.write_all(&bytes).and_then(|_|mf.sync_all()).map_err(|e|e.to_string())?;drop(mf);
+        // Keep a read/share-read-only handle during CreateProcess to prevent
+        // replacement or modification of the verified helper before it launches.
+        let mut guard=OpenOptions::new().read(true).share_mode(1).open(&candidate).map_err(|e|e.to_string())?;
+        verify_reader(&mut guard,&m)?;
+        std::process::Command::new(&candidate).arg("--zread-apply-update").arg(pid.to_string()).current_dir(&stage).spawn().map_err(|e|format!("无法启动已验签更新器：{e}"))?;
+        Ok(())
+    }.await;
+    if let Err(e)=launch_result{
+        // Only the two files in our freshly created staging directory can
+        // be removed. The running old EXE and any previous backups are untouched.
+        let _=fs::remove_file(&candidate);let _=fs::remove_file(&manifest_path);let _=fs::remove_dir(&stage);
+        return Err(e)
+    }
     app.exit(0);Ok(())
 }
 #[cfg(not(windows))]
@@ -265,7 +273,19 @@ mod tests{
         assert!(parse_manifest(manifest.to_string().as_bytes(),&key).is_err());
         assert!(version_tuple("1.2.3").unwrap()<version_tuple("1.10.0").unwrap());
         assert!(version_tuple("01.2.3").is_err());
+        assert_eq!(key_fingerprint(&key).len(),64);
         assert!(!redirect_allowed(&url::Url::parse("https://evil.example/release").unwrap()));
+    }
+    #[test] fn successfully_replaces_and_keeps_previous_fixture(){
+        let dir=stage_folder(&std::env::temp_dir(),std::process::id()).unwrap();
+        let target=dir.join("zread.exe");let replacement=dir.join("replacement.exe");
+        let previous=dir.join("previous.exe");let failed=dir.join("failed.exe");
+        fs::write(&target,b"old fixture").unwrap();fs::write(&replacement,b"new fixture").unwrap();
+        replace_with_rollback(&target,&replacement,&previous,&failed,|_|Ok(())).unwrap();
+        assert_eq!(fs::read(&target).unwrap(),b"new fixture");
+        assert_eq!(fs::read(&previous).unwrap(),b"old fixture");
+        assert!(!failed.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test] fn failed_launch_rolls_back_prior_exe(){
         let dir=stage_folder(&std::env::temp_dir(),std::process::id()).unwrap();

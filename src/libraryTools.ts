@@ -1,16 +1,16 @@
-import {bookProgress,recentBooks,type Book,type Bookmark,type Chapter} from './models'
+import {bookProgress,recentBooks,chapterIndexOf,type Book,type Bookmark,type Chapter} from './models'
 export type ShelfSort='recent'|'title'|'author'|'progress'
 export const shelfGroups=(books:Book[])=>[...new Set(books.map(b=>b.group?.trim()||'').filter(Boolean))].sort((a,b)=>a.localeCompare(b,'zh-CN'))
 export function filteredBooks(books:Book[],activeId:string,term:string,group:string|null,sort:ShelfSort):Book[]{
  const q=term.trim().toLowerCase()
- const filtered=recentBooks(books,activeId).filter(b=>(group===null||(b.group?.trim()||'')===group)&&(!q||(b.title+' '+b.author).toLowerCase().includes(q)))
+ const filtered=recentBooks(books.filter(b=>(group===null||(b.group?.trim()||'')===group)&&(!q||(b.title+' '+b.author).toLowerCase().includes(q))),activeId)
  if(sort==='title')filtered.sort((a,b)=>a.title.localeCompare(b.title,'zh-CN'))
  if(sort==='author')filtered.sort((a,b)=>a.author.localeCompare(b.author,'zh-CN')||a.title.localeCompare(b.title,'zh-CN'))
- if(sort==='progress')filtered.sort((a,b)=>bookProgress(b)-bookProgress(a))
+ if(sort==='progress'){const progress=new Map(filtered.map(b=>[b,bookProgress(b)]));filtered.sort((a,b)=>progress.get(b)!-progress.get(a)!)}
  return filtered
 }
 export function makeBookmark(book:Book,label:string,now=Date.now(),id:string=crypto.randomUUID()):Bookmark{
- const current=book.chapters.find(c=>c.id===book.position.chapterId)
+ const current=book.chapters[chapterIndexOf(book,book.position.chapterId)]
  if(!current)throw new Error('当前章节无法定位')
  if((book.bookmarks?.length??0)>=1000)throw new Error('每本书最多 1000 个书签，请清理不使用的书签')
  return {id,label:label.trim().slice(0,80)||current.title+' · '+Math.round(book.position.ratio*100)+'%',position:{...book.position},createdAt:now}

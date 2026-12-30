@@ -34,3 +34,16 @@ export function verifyBodyPlan(plan:SplitSnapshot,existing:Map<string,number>,li
   if(bytes>limit)throw new Error('本地数据超过 192 MiB，请清理不使用的书籍或缓存')
   return [...existing.keys()].filter(key=>!plan.keep.has(key))
 }
+
+/** Keep IPC transfer and in-memory batch bounded, even near size limit. */
+export function backupBodyBatches(chapters:readonly Chapter[]):Chapter[][]{
+  const batches:Chapter[][]=[];let batch:Chapter[]=[],bytes=0
+  for(const chapter of chapters){
+    if(chapter.text!==undefined||!chapter.cached)continue
+    const size=chapter.cachedBytes??8*1024*1024
+    if(batch.length&&(batch.length>=64||bytes+size>12*1024*1024)){batches.push(batch);batch=[];bytes=0}
+    batch.push(chapter);bytes+=size
+  }
+  if(batch.length)batches.push(batch)
+  return batches
+}

@@ -100,6 +100,17 @@ export async function loadChapterBody(book:Pick<Book,'id'|'sourceId'>,chapter:Pi
     request.onsuccess=()=>resolve(typeof request.result==='string'?request.result:undefined);request.onerror=()=>reject(request.error)
   })
 }
+export async function loadChapterBodies(book:Pick<Book,'id'|'sourceId'>,chapters:readonly Pick<Chapter,'id'>[]):Promise<(string|undefined)[]>{
+  if(chapters.length>64)throw new Error('单次正文读取最多 64 章')
+  if(isTauri())return (await invoke<(string|null)[]>('load_chapter_bodies',{bookId:book.id,sourceId:book.sourceId??'',chapterIds:chapters.map(c=>c.id)})).map(v=>v??undefined)
+  const d=await db()
+  return new Promise((resolve,reject)=>{
+    const tx=d.transaction('chapterBodies'),store=tx.objectStore('chapterBodies')
+    const values=chapters.map(c=>store.get(bodyKey(book,c)))
+    tx.oncomplete=()=>resolve(values.map(r=>typeof r.result==='string'?r.result:undefined))
+    tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error)
+  })
+}
 export async function fetchHtml(origin: string, url: string,request?:RequestOptions,active=()=>true): Promise<string> {
   if (!isTauri()) throw new Error('浏览器预览只支持离线阅读；在线书源请使用桌面版')
   return withReadRetry(()=>invoke<string>('fetch_html', { origin, url, request }),request,active)

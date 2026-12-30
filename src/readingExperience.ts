@@ -1,17 +1,17 @@
-import type {Book,ReadingHistoryEntry} from './models'
+import {chapterIndexOf,type Book,type ReadingHistoryEntry} from './models'
 import {locateParagraph} from './readerParagraphs'
 export const MAX_HISTORY=200
 export function makeHistory(book:Book,openedAt=Date.now(),id:string=crypto.randomUUID()):ReadingHistoryEntry{
-  return {id,bookId:book.id,sourceId:book.sourceId,title:book.title,chapterTitle:book.chapters.find(c=>c.id===book.position.chapterId)?.title??'未定位',position:{...book.position},openedAt}
+  return {id,bookId:book.id,sourceId:book.sourceId,title:book.title,chapterTitle:book.chapters[chapterIndexOf(book,book.position.chapterId)]?.title??'未定位',position:{...book.position},openedAt}
 }
 export function addHistory(history:ReadingHistoryEntry[],entry:ReadingHistoryEntry):ReadingHistoryEntry[]{
   return [entry,...history.filter(x=>x.id!==entry.id)].slice(0,MAX_HISTORY)
 }
 export function canOpenHistory(entry:ReadingHistoryEntry,book:Book|undefined):boolean{
-  return !!book&&entry.bookId===book.id&&entry.sourceId===book.sourceId&&book.chapters.some(c=>c.id===entry.position.chapterId)
+  return !!book&&entry.bookId===book.id&&entry.sourceId===book.sourceId&&chapterIndexOf(book,entry.position.chapterId)>=0
 }
 export function updateHistory(history:ReadingHistoryEntry[],id:string,book:Book):ReadingHistoryEntry[]{
-  return history.map(entry=>entry.id===id&&entry.bookId===book.id&&entry.sourceId===book.sourceId?{...entry,chapterTitle:book.chapters.find(c=>c.id===book.position.chapterId)?.title??entry.chapterTitle,position:{...book.position}}:entry)
+  return history.map(entry=>entry.id===id&&entry.bookId===book.id&&entry.sourceId===book.sourceId?{...entry,chapterTitle:book.chapters[chapterIndexOf(book,book.position.chapterId)]?.title??entry.chapterTitle,position:{...book.position}}:entry)
 }
 function article(reader:HTMLElement,index:number):HTMLElement|null{
   return reader.querySelector('.reader-chapter[data-chapter-index="'+index+'"] .text')

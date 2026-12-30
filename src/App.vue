@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { initialState, bookProgress, type Book, type SearchResult, type Source, type Layout, type Bookmark, type ReadingHistoryEntry, type State, type Chapter } from './models'
+import { initialState, bookProgress, chapterIndexOf, type Book, type SearchResult, type Source, type Layout, type Bookmark, type ReadingHistoryEntry, type State, type Chapter } from './models'
 import BookShelf from './BookShelf.vue'
 import ReaderBody from './ReaderBody.vue'
 import {failureCategory,type FailureCategory} from './networkRetry'
@@ -18,13 +18,13 @@ import {importSourceFile} from './sourceImport'
 import {ensureSnapshotCapacity} from './importLimits'
 import {MAX_READER_WINDOW,extendReaderWindow,locateReadingPosition} from './continuous'
 import {ALL_GROUPS,groupOptions,filterSources,scopedSearchSources,groupSearchResults,type SourceState} from './sourceManagement'
-import { loadState, saveState, saveReadingProgress, loadChapterBody, fetchHtml } from './storage'
+import { loadState, saveState, saveReadingProgress, loadChapterBody, loadChapterBodies, fetchHtml } from './storage'
 import {readingProgress,type ReadingProgress} from './readingProgress'
 import {parseEditedSource,sourceEditorText,newSourceTemplate,diagnoseSource} from './sourceEditor'
 import {makeHistory,addHistory,canOpenHistory,updateHistory,captureTextOffset,scrollToTextOffset,autoScrollDelta} from './readingExperience'
 import {createBackup,sourceExport} from './backup'
 import {readBackupFile,downloadLocalJson} from './backupFile'
-import {bodySize,hasBody} from './bodyStore'
+import {bodySize,hasBody,backupBodyBatches} from './bodyStore'
 import {checkUpdate,applyUpdate,type UpdateStatus} from './updater'
 import {nativePhoneWindow,watchNativePhoneMove,PHONE_PRESETS,type PhoneWindowController,type Size} from './phoneWindow'
 import {CHAPTER_PAGE_SIZE,filteredChapters,pageCount,pageItems,pageForIndex,clampSidebar} from './workbench'
@@ -92,7 +92,7 @@ let pendingSnapshot:{raw:string;bodies:BodyRef[]}|undefined,writing=false,progre
 const pendingReadings=new Map<string,ReadingProgress>()
 let snapshotFailed=false
 const book = computed(() => state.value.books.find(b => b.id === state.value.activeBookId))
-const chapterIndex = computed(() => book.value?.chapters.findIndex(c => c.id === book.value?.position.chapterId) ?? -1)
+const chapterIndex = computed(() => book.value?chapterIndexOf(book.value,book.value.position.chapterId):-1)
 const chapter = computed(() => book.value?.chapters[chapterIndex.value])
 const chapterQuery=ref(''),chapterPage=ref(1),sidebarPreview=ref<number>(),sidebarResizeStart=ref<{x:number;width:number}>()
 const chapterFiltered=computed(()=>filteredChapters(book.value?.chapters??[],chapterQuery.value))
@@ -597,15 +597,22 @@ async function exportFullBackup(){
   try{
     const current=book.value
     const books:Book[]=[]
+    const total=state.value.books.length
     for(const b of state.value.books){
-      const chapters:Chapter[]=[]
-      for(const c of b.chapters){
-        const {cached,cachedBytes,...meta}=c
-        const text=c.text??(cached?await loadChapterBody(b,c):undefined)
-        if(cached&&text===undefined)throw new Error('备份中发现正文缓存缺失，未生成不完整备份')
-        chapters.push({...meta,text})
+      const retrieved=new Map<string,string>()
+      for(const batch of backupBodyBatches(b.chapters)){
+        const texts=await loadChapterBodies(b,batch)
+        if(texts.length!==batch.length||texts.some(t=>t===undefined))throw new Error('备份中发现正文缓存缺失，未生成不完整备份')
+        batch.forEach((c,i)=>retrieved.set(c.id,texts[i]!))
       }
+      const chapters:Chapter[]=b.chapters.map(c=>{
+        const {cached,cachedBytes,...meta}=c
+        const text=c.text??retrieved.get(c.id)
+        if(cached&&text===undefined)throw new Error('备份中发现正文缓存缺失，未生成不完整备份')
+        return {...meta,text}
+      })
       books.push({...b,chapters})
+      backupStatus.value='读取备份正文 '+books.length+'/'+total+' 本'
     }
     const snapshot={...state.value,books,history:current&&activeHistoryId?updateHistory(state.value.history,activeHistoryId,current):state.value.history}
     downloadLocalJson('ZRead-backup-'+new Date().toISOString().slice(0,10)+'.json',createBackup(snapshot))
@@ -1233,10 +1240,11 @@ onUnmounted(() => {
       </section>
     </div>
     <div v-if="showAbout" class="about-overlay" @click.self="!updateBusy&&(showAbout=false)">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.8 · GPL-3.0 <button :disabled="updateBusy" @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.9 · GPL-3.0 <button :disabled="updateBusy" @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <div class="section-title">免安装在线更新</div>
         <div class="source-tools"><button :disabled="updateBusy" @click="inspectUpdate">检查更新</button><button v-if="updateInfo?.status==='available'" :disabled="updateBusy||editorBusy()" @click="installUpdate">下载并更新 {{updateInfo.version}}</button></div>
+        <p v-if="updateInfo?.keyFingerprint" class="muted">更新公钥 SHA256：{{updateInfo.keyFingerprint}}</p>
         <p class="muted">{{updateMessage}} <template v-if="updateInfo?.status==='available'">· {{Math.round((updateInfo.size||0)/1024/1024*10)/10}} MiB</template></p>
         <details><summary>上游来源及第三方声明</summary><pre>{{thirdParty}}</pre></details>
         <details><summary>GPL-3.0 许可证</summary><pre>{{gplLicense}}</pre></details>

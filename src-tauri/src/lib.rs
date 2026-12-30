@@ -134,6 +134,7 @@ fn write_split_snapshot_inner(tx:&Connection,value:&str)->Result<(),String>{
     }
     let mut keep=std::collections::HashSet::new();
     let mut body_bytes:usize=0;
+    let mut insert=tx.prepare("INSERT INTO chapter_body(cache_key,body,encoded_bytes) VALUES(?1,?2,?3) ON CONFLICT(cache_key) DO UPDATE SET body=excluded.body,encoded_bytes=excluded.encoded_bytes WHERE chapter_body.body!=excluded.body").map_err(|e|e.to_string())?;
     for book in state["books"].as_array_mut().unwrap(){
         let id=book["id"].as_str().ok_or("书籍标识缺失")?.to_owned();
         let source=book["sourceId"].as_str().unwrap_or("").to_owned();
@@ -155,7 +156,7 @@ fn write_split_snapshot_inner(tx:&Connection,value:&str)->Result<(),String>{
                 let body=text.as_str().ok_or("正文格式错误")?;
                 let size=serde_json::to_string(body).map_err(|e|e.to_string())?.len();
                 if size>8*1024*1024{return Err("单章正文容量超限".into())}
-                tx.execute("INSERT INTO chapter_body(cache_key,body,encoded_bytes) VALUES(?1,?2,?3) ON CONFLICT(cache_key) DO UPDATE SET body=excluded.body,encoded_bytes=excluded.encoded_bytes WHERE chapter_body.body!=excluded.body",params![key,body,size as i64]).map_err(|e|e.to_string())?;
+                insert.execute(params![key,body,size as i64]).map_err(|e|e.to_string())?;
                 size
             }else{
                 let old=old.ok_or("独立正文缓存缺失，原数据保留")?;
@@ -168,10 +169,15 @@ fn write_split_snapshot_inner(tx:&Connection,value:&str)->Result<(),String>{
             obj.insert("cachedBytes".into(),serde_json::json!(bytes));
         }
     }
+    drop(insert);
     let metadata=state.to_string();
     if body_bytes.saturating_add(metadata.len())>MAX_STATE{return Err("本地数据超过 192 MiB，请清理缓存".into())}
-    for key in existing.keys(){tx.execute("DELETE FROM chapter_body WHERE cache_key=?1",params![key]).map_err(|e|e.to_string())?;}
-    write_snapshot(tx,&metadata)?;
+    {
+        let mut remove=tx.prepare("DELETE FROM chapter_body WHERE cache_key=?1").map_err(|e|e.to_string())?;
+        for key in existing.keys(){remove.execute(params![key]).map_err(|e|e.to_string())?;}
+    }
+    // Metadata is already validated above; no second large JSON parse.
+    tx.execute("INSERT INTO app_state(id,value) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET value=excluded.value",params![metadata]).map_err(|e|e.to_string())?;
     Ok(())
 }
 fn write_split_snapshot(conn:&mut Connection,value:&str)->Result<(),String>{
@@ -204,6 +210,27 @@ fn save_reading_progress(app:tauri::AppHandle,value:serde_json::Value)->Result<(
 fn load_chapter_body(app:tauri::AppHandle,book_id:String,source_id:String,chapter_id:String)->Result<Option<String>,String>{
     let key=body_key(&book_id,&source_id,&chapter_id)?;
     database(&app)?.query_row("SELECT body FROM chapter_body WHERE cache_key=?1",params![key],|row|row.get(0)).optional().map_err(|e|e.to_string())
+}
+/// Bounded, ordered read for backup export. No arbitrary path or SQL.
+fn read_body_batch(conn:&Connection,book_id:&str,source_id:&str,chapter_ids:&[String])->Result<Vec<Option<String>>,String>{
+    if chapter_ids.len()>64{return Err("单次正文读取最多 64 章".into())}
+    let mut stmt=conn.prepare("SELECT body,encoded_bytes FROM chapter_body WHERE cache_key=?1").map_err(|e|e.to_string())?;
+    let mut result=Vec::with_capacity(chapter_ids.len());let mut total=0usize;
+    for id in chapter_ids{
+        let key=body_key(book_id,source_id,id)?;
+        let row:Option<(String,i64)>=stmt.query_row(params![key],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|e.to_string())?;
+        if let Some((text,bytes))=row{
+            if bytes<0||bytes>8*1024*1024{return Err("正文缓存大小无效".into())}
+            total=total.saturating_add(bytes as usize);
+            if total>16*1024*1024{return Err("批量正文超过 16 MiB".into())}
+            result.push(Some(text));
+        }else{result.push(None)}
+    }
+    Ok(result)
+}
+#[tauri::command]
+fn load_chapter_bodies(app:tauri::AppHandle,book_id:String,source_id:String,chapter_ids:Vec<String>)->Result<Vec<Option<String>>,String>{
+    read_body_batch(&database(&app)?,&book_id,&source_id,&chapter_ids)
 }
 fn public_v4(ip: Ipv4Addr) -> bool {
     let [a,b,c,_] = ip.octets();
@@ -350,7 +377,7 @@ async fn fetch_html(origin: String, url: String, request:Option<serde_json::Valu
     Ok(text.into_owned())
 }
 pub fn run() {
-    tauri::Builder::default().invoke_handler(tauri::generate_handler![load_state,save_state,save_reading_progress,load_chapter_body,fetch_html,updater::check_update,updater::apply_update,fonts::list_system_fonts])
+    tauri::Builder::default().invoke_handler(tauri::generate_handler![load_state,save_state,save_reading_progress,load_chapter_body,load_chapter_bodies,fetch_html,updater::check_update,updater::apply_update,fonts::list_system_fonts])
         .run(tauri::generate_context!()).expect("ZRead 启动失败");
 }
 
@@ -420,6 +447,29 @@ mod tests {
         let metadata=migrate_and_load(&mut conn).unwrap().unwrap();
         write_split_snapshot(&mut conn,&metadata).unwrap();
         assert_eq!(read(&conn,&k),"new local");
+    }
+    #[test] fn large_snapshot_reopen_and_failed_restore_is_atomic(){
+        let mut conn=Connection::open_in_memory().unwrap();initialize_database(&conn).unwrap();
+        let books:Vec<serde_json::Value>=(0..20).map(|i|{
+            let chapters:Vec<_>=(0..200).map(|j|serde_json::json!({"id":format!("c-{j}"),"title":format!("chapter {j}"),"text":format!("synthetic {i}:{j}").repeat(10)})).collect();
+            serde_json::json!({"id":format!("b-{i}"),"kind":"local","title":"fixture","chapters":chapters,"position":{"chapterId":"c-100","ratio":0.3}})
+        }).collect();
+        let initial=serde_json::json!({"version":1,"books":books,"sources":[],"activeBookId":"b-19"});
+        write_split_snapshot(&mut conn,&initial.to_string()).unwrap();
+        let count:i64=conn.query_row("SELECT count(*) FROM chapter_body",[],|r|r.get(0)).unwrap();assert_eq!(count,4000);
+        save_reading(&mut conn,serde_json::json!({"bookId":"b-19","position":{"chapterId":"c-199","ratio":0.7,"anchor":"text","offset":4}})).unwrap();
+        let before=migrate_and_load(&mut conn).unwrap().unwrap();
+        let mut damaged:serde_json::Value=serde_json::from_str(&before).unwrap();
+        damaged["books"][0]["chapters"][0]["text"]=serde_json::json!("new body that must roll back");
+        damaged["books"][19]["chapters"][199]["cachedBytes"]=serde_json::json!(1);
+        assert!(write_split_snapshot(&mut conn,&damaged.to_string()).is_err());
+        assert_eq!(migrate_and_load(&mut conn).unwrap().unwrap(),before);
+        let stored:String=conn.query_row("SELECT body FROM chapter_body WHERE cache_key=?1",params![body_key("b-0","","c-0").unwrap()],|r|r.get(0)).unwrap();
+        assert_eq!(stored,"synthetic 0:0".repeat(10));
+        let batch=read_body_batch(&conn,"b-0","",&["c-0".into(),"missing".into(),"c-199".into()]).unwrap();
+        assert_eq!(batch[0].as_deref(),Some(stored.as_str()));assert!(batch[1].is_none());assert!(batch[2].is_some());
+        assert!(read_body_batch(&conn,"b-0","",&vec!["c-0".into();65]).is_err());
+        let count:i64=conn.query_row("SELECT count(*) FROM chapter_body",[],|r|r.get(0)).unwrap();assert_eq!(count,4000);
     }
     #[test] fn denies_local_private_reserved_ipv4() {
         for address in ["127.0.0.1","10.1.1.1","192.168.0.1","169.254.169.254","100.64.0.1","0.0.0.0","192.0.2.1","224.0.0.1"] {
