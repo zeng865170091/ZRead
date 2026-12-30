@@ -47,3 +47,13 @@ describe('reversible phone reading window',()=>{
   await c.restore();expect(m.read().position.x).toBeGreaterThanOrEqual(2000);expect(m.read().inner.width).toBeLessThanOrEqual(784)
  })
 })
+
+it('remembers dragged position, clamps stale monitor geometry and preserves normal window',async()=>{
+  const m=mockWindow(),c=new PhoneWindowController(m.port)
+  await c.enter({width:360,height:640},{x:1600,y:900})
+  const p=await c.location()
+  expect(p.x).toBeLessThanOrEqual(1544);expect(p.y).toBeLessThanOrEqual(360)
+  await c.resize({width:390,height:720})
+  expect((await c.location()).x).toBeLessThanOrEqual(p.x)
+  await c.restore();expect(m.read().position).toEqual({x:120,y:80})
+})

@@ -1,3 +1,4 @@
+mod fonts;
 use std::{net::{IpAddr, Ipv4Addr, SocketAddr}, time::Duration};
 use tauri::Manager;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -349,7 +350,7 @@ async fn fetch_html(origin: String, url: String, request:Option<serde_json::Valu
     Ok(text.into_owned())
 }
 pub fn run() {
-    tauri::Builder::default().invoke_handler(tauri::generate_handler![load_state,save_state,save_reading_progress,load_chapter_body,fetch_html,updater::check_update,updater::apply_update])
+    tauri::Builder::default().invoke_handler(tauri::generate_handler![load_state,save_state,save_reading_progress,load_chapter_body,fetch_html,updater::check_update,updater::apply_update,fonts::list_system_fonts])
         .run(tauri::generate_context!()).expect("ZRead 启动失败");
 }
 

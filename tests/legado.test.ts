@@ -124,3 +124,24 @@ it('reports duplicates inside a source export instead of silently hiding them',(
   const result=importSources(JSON.stringify([row,{...row,bookSourceName:'同地址新名称'}]))
   expect(result.sources).toHaveLength(1);expect(result.duplicates).toBe(1);expect(result.rejected).toBe(0)
 })
+
+it('supports bounded static JSONPath scalar filters but never script evaluation',()=>{
+ const d=parseResponse('{"items":[{"title":"甲","kind":"book","rank":1},{"title":"乙","kind":"video","rank":2},{"title":"丙","kind":"book","rank":3}]}')
+ expect(valueRule(d,"$.items[?(@.kind == 'book')].title")).toBe('甲\n丙')
+ expect(valueRule(d,'$.items[?(@.rank >= 2)].title')).toBe('乙\n丙')
+ expect(()=>valueRule(d,'$.items[?(@.constructor == 1)].title')).toThrow()
+ expect(()=>valueRule(d,'$.items[?(@.rank > 0 && @.kind == "book")]')).toThrow()
+ expect(()=>valueRule(d,'$.items[?(@.rank.toString())]')).toThrow()
+})
+it('normalizes signed TOC list order after all pages and allows declarative page arithmetic',async()=>{
+ const src=importSources(JSON.stringify({bookSourceName:'fixture',bookSourceUrl:'https://example.org',searchUrl:'/s?q={{key}}&p={{page-1}}',
+ ruleSearch:{bookList:'$.items',name:'$.name',bookUrl:'$.url'},
+ ruleToc:{chapterList:'-@css:a.chapter',chapterName:'@text',chapterUrl:'@href',nextTocUrl:'@css:a.next@href'},
+ ruleContent:{content:'@css:p@text'}})).sources[0]!
+ expect(src.problems).toEqual([])
+ expect(compileSearchUrl(src.origin,src.raw.searchUrl as string,'书',2)).toContain('p=1')
+ const fetch=vi.fn(async(_:string,url:string)=>url.endsWith('/book')?'<a class="chapter" href="/3">三</a><a class="next" href="/p2">下一页</a>':'<a class="chapter" href="/2">二</a><a class="chapter" href="/1">一</a>')
+ const b=await openOnlineBook(src,{sourceId:src.id,title:'书',author:'',url:'https://example.org/book'},fetch)
+ expect(b.chapters.map(c=>c.title)).toEqual(['一','二','三'])
+ expect(()=>compileSearchUrl(src.origin,'/s?q={{key}}&p={{page*2}}','书')).toThrow()
+})

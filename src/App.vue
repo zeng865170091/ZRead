@@ -6,12 +6,12 @@ import gplLicense from '../LICENSE?raw'
 import thirdParty from '../THIRD_PARTY_NOTICES.md?raw'
 const licenseTexts=import.meta.glob('../LICENSES/*.txt',{eager:true,query:'?raw',import:'default'}) as Record<string,string>
 const showAbout=ref(false),showSettings=ref(false),showBackup=ref(false)
-const phoneMode=ref(false),phoneBusy=ref(false),phonePreview=ref(false),phoneActual=ref<Size>();let phoneController:PhoneWindowController|undefined
+const phoneMode=ref(false),phoneBusy=ref(false),phonePreview=ref(false),phoneActual=ref<Size>();let phoneController:PhoneWindowController|undefined,unlistenPhoneMove:(()=>void)|undefined
 const updateInfo=ref<UpdateStatus>(),updateBusy=ref(false),updateMessage=ref('')
 const backupInput=ref<HTMLInputElement>(),backupPreview=ref<State>(),backupStatus=ref(''),backupBusy=ref(false)
 import { importTxt } from './local'
 import {importEpub} from './epub'
-import { searchSource, searchSourcePages, openOnlineBook, loadChapter, recheckSource, sourceHasPureScript } from './sources'
+import { searchSource, searchSourcePages, openOnlineBook, loadChapter, recheckSource, sourceHasPureScript, allowedUrl } from './sources'
 import {importSourceFile} from './sourceImport'
 import {ensureSnapshotCapacity} from './importLimits'
 import {MAX_READER_WINDOW,extendReaderWindow,locateReadingPosition} from './continuous'
@@ -24,12 +24,22 @@ import {createBackup,sourceExport} from './backup'
 import {readBackupFile,downloadLocalJson} from './backupFile'
 import {bodySize,hasBody} from './bodyStore'
 import {checkUpdate,applyUpdate,type UpdateStatus} from './updater'
-import {nativePhoneWindow,PHONE_PRESETS,type PhoneWindowController,type Size} from './phoneWindow'
+import {nativePhoneWindow,watchNativePhoneMove,PHONE_PRESETS,type PhoneWindowController,type Size} from './phoneWindow'
 import {CHAPTER_PAGE_SIZE,filteredChapters,pageCount,pageItems,pageForIndex,clampSidebar} from './workbench'
 import { matchesKnownBook, refreshDirectory, switchBookSource, cacheTargets, clearOnlineCache } from './bookMaintenance'
 import {makeBookmark,searchCachedText,type TextMatch} from './libraryTools'
-import {normalizeReaderSettings,fontCss,type ReaderSettings} from './readerSettings'
+import {normalizeReaderSettings,fontCss,normalizePhonePosition,type ReaderSettings} from './readerSettings'
 
+import {installedFonts} from './systemFonts'
+const fontList=ref<string[]>([]),fontsBusy=ref(false),fontsMessage=ref('')
+async function openSettings(){
+  stopAutoScroll();showSettings.value=true
+  if(fontsBusy.value||fontList.value.length)return
+  fontsBusy.value=true
+  try{fontList.value=await installedFonts();fontsMessage.value=fontList.value.length?'':'未获得系统列表，可手动填写字体名称'}
+  catch{fontsMessage.value='系统字体列表读取失败，可手动填写名称'}
+  finally{fontsBusy.value=false}
+}
 const state = ref(initialState())
 const ready = ref(false), fatal = ref(''), status = ref(''), savingError = ref('')
 type Tab = 'library'|'sources'|'search'|'find'
@@ -62,7 +72,13 @@ let maintenanceGeneration=0
 const busy = ref(false), loadingChapter = ref(false), chapterError = ref('')
 const renderIndices=ref<number[]>([]),paging=ref(false),pagingError=ref(''),pagingDirection=ref<1|-1>(1)
 const pendingChapterLoads=new Map<string,Promise<void>>()
-let selectionGeneration = 0, searchGeneration = 0
+const chapterUrlSets=new WeakMap<Chapter[],ReadonlySet<string>>()
+function knownChapterUrls(b:Book){
+  let urls=chapterUrlSets.get(b.chapters)
+  if(!urls){urls=new Set(b.chapters.flatMap(c=>c.url?[allowedUrl(currentSource(b.sourceId)!.origin,c.url)]:[]));chapterUrlSets.set(b.chapters,urls)}
+  return urls
+}
+let selectionGeneration = 0, searchGeneration = 0, scrollFrame=0
 let activeHistoryId='',autoFrame=0,autoTimestamp=0,autoRemainder=0
 const autoScrolling=ref(false)
 let saveTimer: ReturnType<typeof setTimeout> | undefined, restoring = false
@@ -116,7 +132,7 @@ const findInput=ref<HTMLInputElement>()
 const bookmarkLabel=ref(''),textQuery=ref(''),textMatches=ref<TextMatch[]>([]),textSearching=ref(false),textFindStatus=ref(''),textFor=ref('')
 let textGeneration=0
 watch(()=>book.value?.id,()=>{textGeneration++;textSearching.value=false;textMatches.value=[];textFindStatus.value='';textFor.value=''})
-const readerStyle=computed(()=>({fontSize:state.value.settings.fontSize+'px',lineHeight:state.value.settings.lineHeight,fontFamily:fontCss(state.value.settings.font),'--reader-width':state.value.settings.readerWidth+'px'}))
+const readerStyle=computed(()=>({fontSize:state.value.settings.fontSize+'px',lineHeight:state.value.settings.lineHeight,fontFamily:fontCss(state.value.settings.font,state.value.settings.systemFont),'--reader-width':state.value.settings.readerWidth+'px'}))
 const cachedCount=computed(()=>book.value?.chapters.filter(hasBody).length??0)
 const progress = computed(() => book.value ? bookProgress(book.value) : 0)
 const enabledCount = computed(() => state.value.sources.filter(s => s.enabled && !s.problems.length).length)
@@ -234,7 +250,7 @@ async function ensureChapterText(b:Book,index:number):Promise<void>{
     if(b.kind==='local')throw new Error('本地正文缺失，请从备份恢复')
     const source=currentSource(b.sourceId)
     if(!source)throw new Error('书源不存在，已缓存章节仍可阅读')
-    const content=await loadChapter(source,c,fetchHtml,b.chapters[index+1]?.url,b.chapters.flatMap(c=>c.url?[c.url]:[]))
+    const content=await loadChapter(source,c,fetchHtml,b.chapters[index+1]?.url,knownChapterUrls(b))
     if(!state.value.books.includes(b)||!b.chapters.includes(c)||currentSource(b.sourceId)!==source)throw new Error('书籍或书源已变更，请重试')
     if(!content)throw new Error('未获取到正文')
     c.text=content;loadedBodies.set(c,b)
@@ -278,9 +294,9 @@ async function fillShortReader(generation:number){
   // Load one neighbor up front; fill a short local chapter window only
   // until it becomes scrollable, with strict caps on speculative online I/O.
   if(!state.value.settings.continuous)return
-  const limit=book.value?.kind==='online'?2:MAX_READER_WINDOW
+  const limit=book.value?.kind==='online'?3:MAX_READER_WINDOW
   for(let i=0;i<limit&&generation===selectionGeneration;i++){
-    if(i>0&&reader.value&&reader.value.scrollHeight-reader.value.clientHeight>120)break
+    if(i>0&&reader.value&&reader.value.scrollHeight-reader.value.clientHeight-reader.value.scrollTop>Math.max(480,reader.value.clientHeight*2.5))break
     if(!await loadAdjacent(1))break
   }
 }
@@ -391,7 +407,12 @@ function move(delta: number) {
   const b = book.value, next = b?.chapters[chapterIndex.value + delta]
   if (b && next) void chooseBook(b, next.id, false)
 }
-function onScroll() {
+function onScroll(){
+  if(scrollFrame)return
+  const generation=selectionGeneration
+  scrollFrame=requestAnimationFrame(()=>{scrollFrame=0;if(generation===selectionGeneration)updateScroll()})
+}
+function updateScroll(prefetch=true) {
   if (backupBusy.value || updateBusy.value || restoring || loadingChapter.value || !reader.value || !book.value || chapterError.value) return
   const target=reader.value,b=book.value
   const position=locateReadingPosition(readMetrics(),target.scrollTop+8)
@@ -404,9 +425,9 @@ function onScroll() {
       queueReading(b)
     }
   }
-  if(!state.value.settings.continuous)return
+  if(!prefetch||!state.value.settings.continuous)return
   const remaining=target.scrollHeight-target.clientHeight-target.scrollTop
-  if(remaining<Math.max(240,target.clientHeight*.6))void loadAdjacent(1)
+  if(remaining<Math.max(480,target.clientHeight*2.5))void loadAdjacent(1)
   else if(target.scrollTop<80)void loadAdjacent(-1)
 }
 function onReaderWheel(event:WheelEvent){
@@ -841,6 +862,7 @@ function deleteSource(src: Source) {
 }
 async function setLayout(layout: Layout) {
   if(phoneMode.value&&!await exitPhone())return
+  updateScroll(false)
   const position=book.value?.position
   state.value.settings.layout = layout
   if(position)await restoreScroll(position)
@@ -849,12 +871,13 @@ async function setLayout(layout: Layout) {
 function requestedPhoneSize(){return {width:state.value.settings.phoneWidth,height:state.value.settings.phoneHeight}}
 async function enterPhone(){
   if(phoneBusy.value||phoneMode.value||!book.value||loadingChapter.value||paging.value)return
-  const position=book.value.position,generation=selectionGeneration
+  updateScroll(false)
+  const position={...book.value.position},generation=selectionGeneration
   phoneBusy.value=true;restoring=true;stopAutoScroll()
   try{
     phoneController??=nativePhoneWindow()
     phonePreview.value=!phoneController
-    phoneActual.value=phoneController?await phoneController.enter(requestedPhoneSize()):requestedPhoneSize()
+    phoneActual.value=phoneController?await phoneController.enter(requestedPhoneSize(),state.value.settings.phonePosition):requestedPhoneSize()
     phoneMode.value=true
     status.value='手机阅读 '+phoneActual.value.width+' × '+phoneActual.value.height+'，Esc 恢复窗口'
     if(generation===selectionGeneration)await restoreScroll(position,generation)
@@ -867,12 +890,14 @@ async function enterPhone(){
 async function exitPhone():Promise<boolean>{
   if(!phoneMode.value)return true
   if(phoneBusy.value)return false
+  updateScroll(false)
   const position=book.value?.position,generation=selectionGeneration
   phoneBusy.value=true;restoring=true;stopAutoScroll()
   try{
+    if(phoneController)state.value.settings.phonePosition=normalizePhonePosition(await phoneController.location())
     await phoneController?.restore();phoneMode.value=false;phoneActual.value=undefined;phonePreview.value=false
     if(position&&generation===selectionGeneration)await restoreScroll(position,generation)
-    status.value='已恢复原窗口';return true
+    status.value='已恢复原窗口';persist();return true
   }catch(e){status.value='恢复窗口失败，可重试：'+String(e instanceof Error?e.message:e);return false}
   finally{phoneBusy.value=false;restoring=false}
 }
@@ -888,6 +913,7 @@ async function resizePhone(){
   finally{phoneBusy.value=false;restoring=false}
 }
 async function changeSettings(patch:Partial<ReaderSettings>){
+  updateScroll(false)
   const position=book.value?.position
   state.value.settings=normalizeReaderSettings({...state.value.settings,...patch})
   if(phoneMode.value&&(patch.phoneWidth!==undefined||patch.phoneHeight!==undefined))await resizePhone()
@@ -929,14 +955,15 @@ onMounted(async () => {
   document.addEventListener('visibilitychange',onVisibility)
   window.addEventListener('blur',stopOnBlur)
   window.addEventListener('pagehide',flushReading)
+  try{unlistenPhoneMove=await watchNativePhoneMove(p=>{if(phoneMode.value&&!phoneBusy.value){state.value.settings.phonePosition=normalizePhonePosition(p);scheduleFullSave()}})}catch{/* browser/native without listener support */}
 })
 onUnmounted(() => {
-  window.removeEventListener('keydown', keyboard);document.removeEventListener('visibilitychange',onVisibility);window.removeEventListener('blur',stopOnBlur);stopAutoScroll();finishHistory();window.removeEventListener('pagehide',flushReading);if(saveTimer)persist();else flushReading()
+  if(scrollFrame)cancelAnimationFrame(scrollFrame);unlistenPhoneMove?.();window.removeEventListener('keydown', keyboard);document.removeEventListener('visibilitychange',onVisibility);window.removeEventListener('blur',stopOnBlur);stopAutoScroll();finishHistory();window.removeEventListener('pagehide',flushReading);if(saveTimer)persist();else flushReading()
 })
 </script>
 
 <template>
-  <main :class="['app',state.settings.theme,phoneMode?'phone':state.settings.layout,{'phone-preview':phoneMode&&phonePreview}]" :style="{'--sidebar-width':(sidebarPreview??state.settings.sidebarWidth)+'px','--phone-width':(phoneActual?.width??state.settings.phoneWidth)+'px','--phone-height':(phoneActual?.height??state.settings.phoneHeight)+'px'}">
+  <main :class="['app',state.settings.theme,phoneMode?'phone':state.settings.layout,{'phone-preview':phoneMode&&phonePreview,'phone-minimal':phoneMode&&state.settings.phoneMinimal}]" :style="{'--sidebar-width':(sidebarPreview??state.settings.sidebarWidth)+'px','--phone-width':(phoneActual?.width??state.settings.phoneWidth)+'px','--phone-height':(phoneActual?.height??state.settings.phoneHeight)+'px'}">
     <header class="top">
       <strong>ZRead</strong>
       <button @click="showShelf" :class="{selected:screen==='shelf'}" :disabled="!ready||phoneBusy">书架</button>
@@ -950,7 +977,7 @@ onUnmounted(() => {
       <button v-else :disabled="phoneBusy" @click="exitPhone">恢复窗口</button>
       <span class="grow"></span>
       <button v-if="!phoneMode" @click="changeSettings({theme:state.settings.theme==='dark'?'light':'dark'})">主题</button>
-      <button :disabled="phoneBusy" @click="stopAutoScroll();showSettings=true">阅读设置</button>
+      <button :disabled="phoneBusy" @click="openSettings">阅读设置</button>
       <button v-if="!phoneMode" @click="persist" :disabled="!ready">保存</button>
       <button v-if="!phoneMode" :disabled="!ready||editorBusy()||loadingChapter||paging" @click="openBackup">备份</button>
       <button v-if="!phoneMode" @click="stopAutoScroll();showAbout=true">关于</button>
@@ -1068,9 +1095,9 @@ onUnmounted(() => {
       <div v-if="!phoneMode&&state.settings.layout==='workbench'" class="sidebar-resize" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" :aria-valuenow="sidebarPreview??state.settings.sidebarWidth" aria-valuemin="220" aria-valuemax="520" tabindex="0" @pointerdown="startSidebarResize" @pointermove="moveSidebarResize" @pointerup="finishSidebarResize" @pointercancel="finishSidebarResize" @keydown="keyboardSidebar"></div>
       <section class="editor">
         <div class="editor-toolbar">
-          <button @click="move(-1)" :disabled="chapterIndex<=0">‹ 上一章</button>
+          <button @click="move(-1)" :disabled="chapterIndex<=0" title="上一章" aria-label="上一章">{{phoneMode&&state.settings.phoneMinimal?'‹':'‹ 上一章'}}</button>
           <span class="title">{{book?.title || '未打开书籍'}}<template v-if="chapter"> / {{chapter.title}}</template></span>
-          <button @click="move(1)" :disabled="!book || chapterIndex>=book.chapters.length-1">下一章 ›</button>
+          <button @click="move(1)" :disabled="!book || chapterIndex>=book.chapters.length-1" title="下一章" aria-label="下一章">{{phoneMode&&state.settings.phoneMinimal?'›':'下一章 ›'}}</button>
           <button :disabled="!book||loadingChapter" @click="toggleAutoScroll">{{autoScrolling?'暂停滚屏':'自动滚屏'}}</button>
           <button v-if="phoneMode||state.settings.layout==='workbench'" :disabled="!book||loadingChapter" title="添加当前书签" @click="tab='find';addBookmark()">☆</button>
           <label v-if="!phoneMode&&state.settings.layout==='workbench'"><input type="checkbox" :checked="state.settings.continuous" @change="toggleContinuous"> 连续阅读</label>
@@ -1118,22 +1145,27 @@ onUnmounted(() => {
         <div class="section-title">阅读设置 <button @click="showSettings=false">关闭 ×</button></div>
         <label>主题 <select :value="state.settings.theme" @change="changeSettings({theme:($event.target as HTMLSelectElement).value as ReaderSettings['theme']})"><option value="dark">深色</option><option value="light">浅色</option><option value="warm">暖色</option></select></label>
         <label>字体 <select :value="state.settings.font" @change="changeSettings({font:($event.target as HTMLSelectElement).value as ReaderSettings['font']})"><option value="mono">等宽／工作台</option><option value="sans">无衬线</option><option value="serif">衬线</option></select></label>
+        <label>系统字体 <select aria-label="系统字体" :value="state.settings.systemFont" @change="changeSettings({systemFont:($event.target as HTMLSelectElement).value})"><option value="">使用字体类别</option><option v-if="state.settings.systemFont&&!fontList.includes(state.settings.systemFont)" :value="state.settings.systemFont">{{state.settings.systemFont}}</option><option v-for="name in fontList" :key="name" :value="name">{{name}}</option></select></label>
+        <label>手动字体名称 <input aria-label="手动字体名称" type="text" maxlength="128" :value="state.settings.systemFont" @change="changeSettings({systemFont:($event.target as HTMLInputElement).value})"></label>
+        <small v-if="fontsBusy">正在读取系统字体…</small><small v-else-if="fontsMessage">{{fontsMessage}}</small>
         <label>字号 <input aria-label="设置字号" type="number" min="12" max="36" :value="state.settings.fontSize" @change="changeSettings({fontSize:Number(($event.target as HTMLInputElement).value)})"></label>
         <label>行距 <input aria-label="设置行距" type="number" min="1.2" max="2.8" step=".1" :value="state.settings.lineHeight" @change="changeSettings({lineHeight:Number(($event.target as HTMLInputElement).value)})"></label>
         <label v-if="!phoneMode">侧栏宽度 <input aria-label="设置侧栏宽度" type="number" min="220" max="520" step="20" :value="state.settings.sidebarWidth" @change="changeSettings({sidebarWidth:Number(($event.target as HTMLInputElement).value)})"></label>
         <label v-if="!phoneMode">正文宽度 <input aria-label="设置正文宽度" type="number" min="480" max="1400" step="40" :value="state.settings.readerWidth" @change="changeSettings({readerWidth:Number(($event.target as HTMLInputElement).value)})"></label>
         <div class="section-title">手机阅读窗口（逻辑像素）</div>
         <div class="source-tools phone-presets"><button v-for="size in PHONE_PRESETS" :key="size.width" :disabled="phoneBusy" @click="changeSettings({phoneWidth:size.width,phoneHeight:size.height})">{{size.width}} × {{size.height}}</button></div>
+        <label><input type="checkbox" :checked="state.settings.phoneMinimal" @change="changeSettings({phoneMinimal:($event.target as HTMLInputElement).checked})"> 手机模式精简工具栏</label>
+        <button @click="changeSettings({phonePosition:undefined})">清除记忆的手机窗口位置</button>
         <label>窗口宽度 <input aria-label="手机窗口宽度" type="number" min="320" max="560" step="10" :disabled="phoneBusy" :value="state.settings.phoneWidth" @change="changeSettings({phoneWidth:Number(($event.target as HTMLInputElement).value)})"></label>
         <label>窗口高度 <input aria-label="手机窗口高度" type="number" min="480" max="960" step="20" :disabled="phoneBusy" :value="state.settings.phoneHeight" @change="changeSettings({phoneHeight:Number(($event.target as HTMLInputElement).value)})"></label>
         <label>自动滚屏速度(px/s) <input aria-label="滚屏速度" type="number" min="10" max="180" step="5" :value="state.settings.autoScrollSpeed" @change="changeSettings({autoScrollSpeed:Number(($event.target as HTMLInputElement).value)})"></label>
         <label><input type="checkbox" :checked="state.settings.shortcuts" @change="changeSettings({shortcuts:($event.target as HTMLInputElement).checked})"> 启用应用内阅读快捷键</label>
         <p class="muted">Alt+←/→ 切章；PageUp/PageDown 滚动；Ctrl+F 检索；Ctrl+B 切换精简阅读；Esc 恢复精简或手机窗口。仅应用内生效。</p>
-        <button @click="changeSettings({fontSize:17,lineHeight:1.8,readerWidth:840,font:'mono',theme:'dark',shortcuts:true,autoScrollSpeed:45,sidebarWidth:280,phoneWidth:390,phoneHeight:720})">恢复默认排版</button>
+        <button @click="changeSettings({fontSize:17,lineHeight:1.8,readerWidth:840,font:'mono',systemFont:'',phoneMinimal:true,phonePosition:undefined,theme:'dark',shortcuts:true,autoScrollSpeed:45,sidebarWidth:280,phoneWidth:390,phoneHeight:720})">恢复默认排版</button>
       </section>
     </div>
     <div v-if="showAbout" class="about-overlay" @click.self="!updateBusy&&(showAbout=false)">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.6 · GPL-3.0 <button :disabled="updateBusy" @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.7 · GPL-3.0 <button :disabled="updateBusy" @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <div class="section-title">免安装在线更新</div>
         <div class="source-tools"><button :disabled="updateBusy" @click="inspectUpdate">检查更新</button><button v-if="updateInfo?.status==='available'" :disabled="updateBusy||editorBusy()" @click="installUpdate">下载并更新 {{updateInfo.version}}</button></div>

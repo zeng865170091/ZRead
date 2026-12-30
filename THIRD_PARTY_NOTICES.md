@@ -18,6 +18,7 @@ https://github.com/LegadoTeam/legado/tree/948e54093a5efb169d466313f975dbab7b075d
 - app/src/main/java/io/legado/app/model/analyzeRule/AnalyzeByXPath.kt
 - app/src/main/java/io/legado/app/model/analyzeRule/AnalyzeByJSonPath.kt
 - app/src/main/java/io/legado/app/model/analyzeRule/AnalyzeRule.kt
+- app/src/main/java/io/legado/app/model/webBook/BookChapterList.kt (TOC order prefix, adapted 2026-12-30)
 
 Ported/modified 2026-12-29 for ZRead. Kotlin logic was translated into
 TypeScript, using WebView DOM/XPath, JSONPath-Plus and RE2JS, with explicit

@@ -190,6 +190,58 @@ function xpath(ctx:Context,rule:string):Context[]{
     }
   }
 }
+// JSONPath filter subset: own-property access, scalar comparisons only.
+// No code evaluator, prototype traversal, regular expressions or function calls.
+type Scalar=null|boolean|number|string
+function parseFilterExpression(expression:string):{keys:string[];op:string;expected:Scalar}{
+  const m=expression.trim().match(/^@((?:\.[\p{L}_][\p{L}\p{N}_-]*)+)[ \t]*(===|!==|==|!=|>=|<=|>|<)[ \t]*(.+)$/u)
+  if(!m)throw new Error('暂不支持该 JSONPath 过滤表达式')
+  const keys=m[1]!.slice(1).split('.')
+  if(keys.length>12||keys.some(k=>['__proto__','constructor','prototype'].includes(k)))throw new Error('JSONPath 过滤字段无效')
+  let expected:unknown
+  try{expected=JSON.parse(m[3]!)}catch{
+    const quoted=m[3]!.match(/^'([^'\\]*)'$/)
+    if(!quoted)throw new Error('JSONPath 仅支持标量常量比较')
+    expected=quoted[1]
+  }
+  if(expected!==null&&!['number','boolean','string'].includes(typeof expected))throw new Error('JSONPath 仅支持标量常量比较')
+  if(typeof expected==='number'&&!Number.isFinite(expected))throw new Error('JSONPath 数值无效')
+  return{keys,op:m[2]!,expected:expected as Scalar}
+}
+function filterMatches(value:unknown,filter:ReturnType<typeof parseFilterExpression>):boolean{
+  let actual=value
+  for(const key of filter.keys){
+    if(!isObject(actual)||!Object.hasOwn(actual,key))return false
+    actual=actual[key]
+  }
+  const {op,expected}=filter
+  if(op==='=='||op==='===')return actual===expected
+  if(op==='!='||op==='!==')return (actual===null||['string','number','boolean'].includes(typeof actual))&&actual!==expected
+  if(typeof actual!=='number'||typeof expected!=='number')return false
+  return op==='>'?actual>expected:op==='<'?actual<expected:op==='>='?actual>=expected:actual<=expected
+}
+function filterPlan(path:string){
+  const at=path.indexOf('[?(')
+  if(at<0){
+    if(/\[\s*\?|\[\s*\(/.test(path))throw new Error('暂不支持 JSONPath 脚本过滤')
+    return undefined
+  }
+  // Permit exactly one bounded filter, with a non-executable JSONPath suffix.
+  // Respect quoted constants while locating the closing token.
+  let end=-1,quote='',escaped=false
+  for(let i=at+3;i<path.length;i++){
+    const c=path[i]!
+    if(escaped){escaped=false;continue}
+    if(c==='\\'){escaped=true;continue}
+    if(quote){if(c===quote)quote='';continue}
+    if(c==='"'||c==="'"){quote=c;continue}
+    if(c===')'&&path[i+1]===']'){end=i;break}
+  }
+  if(end<0)throw new Error('JSONPath 过滤括号未闭合')
+  const prefix=path.slice(0,at),suffix=path.slice(end+2)
+  if(!prefix.startsWith('$')||/\[\s*[?(]/.test(prefix+suffix))throw new Error('暂不支持多级或脚本 JSONPath 过滤')
+  return {prefix,filter:parseFilterExpression(path.slice(at+3,end)),suffix}
+}
 function jsonpath(ctx:Context,rule:string):Context[]{
   if(ctx.kind!=='json')return []
   let path=rule.trim()
@@ -198,10 +250,25 @@ function jsonpath(ctx:Context,rule:string):Context[]{
     else if(path.startsWith('.'))path='$'+path
     else throw new Error('不支持的 JSONPath 字段')
   }
-  // Never use JSONPath's script evaluator for untrusted sources.
-  if(/\[\s*\?|\[\s*\(/.test(path))throw new Error('暂不支持 JSONPath 脚本过滤')
-  const result=JSONPath({path,json:ctx.value as any,eval:false,wrap:true}) as unknown[]
-  return result.slice(0,MAX_RESULTS).map(fromJson)
+  const plan=filterPlan(path)
+  const evaluate=(p:string,json:unknown):unknown[]=>JSONPath({path:p,json:json as any,eval:false,wrap:true}) as unknown[]
+  if(!plan)return evaluate(path,ctx.value).slice(0,MAX_RESULTS).map(fromJson)
+  const rows=evaluate(plan.prefix,ctx.value)
+  const output:unknown[]=[]
+  let checked=0
+  for(const row of rows){
+    // An explicit filter operates on array elements or object members.
+    const candidates=Array.isArray(row)?row:isObject(row)?Object.values(row):[]
+    for(const candidate of candidates){
+      if(++checked>20000)throw new Error('JSONPath 过滤候选数量超过上限')
+      if(filterMatches(candidate,plan.filter)){
+        if(plan.suffix)output.push(...evaluate('$'+plan.suffix,candidate).slice(0,MAX_RESULTS-output.length))
+        else output.push(candidate)
+        if(output.length>=MAX_RESULTS)return output.slice(0,MAX_RESULTS).map(fromJson)
+      }
+    }
+  }
+  return output.map(fromJson)
 }
 function pickMode(ctx:Context,part:string,mode:Mode):{body:string,mode:Mode}{
   const match=part.match(/^@(css|xpath|json):/i)
@@ -263,7 +330,9 @@ export function inspectRule(rule:string,purpose:Purpose):void{
   if(parts.pattern&&purpose==='list')throw new Error('暂不支持列表正则替换')
   // Syntax preflight only, actual rule evaluation uses the real response kind.
   if(parts.base)splitRule(parts.base,ops)
-  if(/(?:^|@json:)\$.*\[\s*(?:\?|\()/i.test(parts.base))throw new Error('暂不支持 JSONPath 脚本过滤')
+  if(/(?:^|@json:)\$.*\[\s*(?:\?|\()/i.test(parts.base)){
+    const scan=splitRule(parts.base,ops);for(const part of scan.parts)filterPlan(part.trim().replace(/^@json:/i,''))
+  }
 }
 export function listRule(ctx:Context,rule:string):Context[]{
   inspectRule(rule,'list')

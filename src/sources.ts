@@ -27,6 +27,8 @@ export function compileSearchUrl(base:string,template:string,keyword:string,page
   if(plan.options.method!=='GET')throw new Error('使用请求计划处理 POST')
   return plan.url
 }
+// Legado BookChapterList.kt, pinned upstream: '-' reverses the complete TOC, '+' explicitly preserves order.
+function tocListRule(raw:string){return raw.replace(/^[-+]/,'')}
 const scriptFields:Record<string,string[]>={ruleSearch:['bookList','name','author','bookUrl'],ruleBookInfo:['init','name','author','tocUrl'],ruleToc:['chapterList','chapterName','chapterUrl','nextTocUrl'],ruleContent:['content','nextContentUrl']}
 export function sourceHasPureScript(raw:Dict):boolean{
   return hasScript(str(raw.searchUrl))||Object.entries(scriptFields).some(([group,keys])=>keys.some(k=>hasScript(str(obj(raw[group])[k]))))
@@ -49,14 +51,14 @@ export function inspectSource(raw: Dict,scriptAllowed=false): string[] {
   for(const [group,keys] of Object.entries(scriptFields))for(const key of keys){
     const value=str(obj(raw[group])[key])
     if(value){
-      try {inspectScriptRule(value,['bookList','chapterList','init'].includes(key)?'list':'value',scriptAllowed)}
+      try {inspectScriptRule(group==='ruleToc'&&key==='chapterList'?tocListRule(value):value,['bookList','chapterList','init'].includes(key)?'list':'value',scriptAllowed)}
       catch(e){problems.push(group+'.'+key+': '+String(e instanceof Error?e.message:e))}
     }
   }
   const cleanup=str(obj(raw.ruleContent).replaceRegex)
   if(cleanup){try{assertDeclarative(cleanup);cleanText('测试',cleanup)}catch(e){problems.push('ruleContent.replaceRegex: '+String(e instanceof Error?e.message:e))}}
   for(const [group,keys] of Object.entries({
-    ruleToc:['preUpdateJs'],
+    ruleToc:['preUpdateJs','formatJs'],
     ruleContent:['webJs','sourceRegex','payAction']
   }))for(const key of keys)if(str(obj(raw[group])[key]))problems.push('暂不支持 '+group+'.'+key)
   return [...new Set(problems)]
@@ -169,7 +171,7 @@ export async function openOnlineBook(source: Source, result: SearchResult, fetch
     if(visited.has(url))throw new Error('目录分页出现循环')
     visited.add(url)
     scope.baseUrl=url.split(/,\s*\{/)[0]
-    for(const el of await listRuleAsync(d,str(rule.chapterList),scope)){
+    for(const el of await listRuleAsync(d,tocListRule(str(rule.chapterList)),scope)){
       const name=(await valueRuleAsync(el,str(rule.chapterName),scope));const href=(await valueRuleAsync(el,str(rule.chapterUrl),scope))
       if(!name||!href)continue
       try{
@@ -192,17 +194,18 @@ export async function openOnlineBook(source: Source, result: SearchResult, fetch
     url=queue.shift()!;d=await fetchResource(source,url,fetch)
   }
   if (!chapters.length) throw new Error('没有识别到章节，请核对目录规则')
+  if(str(rule.chapterList).startsWith('-'))chapters.reverse()
   onStage?.('toc',chapters.length+' 章')
   return { id: crypto.randomUUID(), title, author, kind: 'online', sourceId: source.id, url: result.url, chapters, position: { chapterId: chapters[0]!.id, ratio: 0 } }
 }
-export async function loadChapter(source: Source, chapter: Chapter, fetch: FetchHtml, nextChapterUrl?:string,knownChapters?:readonly string[]): Promise<string> {
+export async function loadChapter(source: Source, chapter: Chapter, fetch: FetchHtml, nextChapterUrl?:string,knownChapters?:readonly string[]|ReadonlySet<string>): Promise<string> {
   requireSupported(source)
   const rule=obj(source.raw.ruleContent)
   const parts:string[]=[];const visited=new Set<string>()
   let url=allowedUrl(source.origin,chapter.url||'')
   const scope=scriptScope(source.scriptAllowed===true,{baseUrl:url.split(/,\s*\{/)[0]})
   const boundary=nextChapterUrl?allowedUrl(source.origin,nextChapterUrl):''
-  const known=new Set((knownChapters??[]).map(ref=>allowedUrl(source.origin,ref)))
+  const known=knownChapters instanceof Set?knownChapters:new Set(Array.from(knownChapters??[],ref=>allowedUrl(source.origin,ref)))
   const queue:string[]=[]
   let total=0
   for(let page=0;page<8;page++){

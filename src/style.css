@@ -83,3 +83,9 @@ button.primary{background:var(--accent);color:white}button.primary:hover:not(:di
 .app.phone-preview{width:min(100%,var(--phone-width,390px));height:min(100%,var(--phone-height,720px));margin:auto;border:1px solid var(--border)}
 .app.phone-preview .about-overlay{position:absolute;inset:0}
 .app.phone-preview{position:relative}
+
+/* Phone toolbar stays on one line and reserves the reading area. */
+.app.phone.phone-minimal .editor-toolbar{flex-wrap:nowrap}
+.app.phone.phone-minimal .editor-toolbar .title{order:0;flex:1;flex-basis:0}
+.app.phone.phone-minimal .editor-toolbar button{flex-shrink:0}
+.settings-panel input[type=text],.settings-panel select{min-width:0;max-width:62%;color:var(--fg);background:var(--bg);border:1px solid var(--border);padding:5px}
