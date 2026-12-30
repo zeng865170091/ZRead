@@ -89,3 +89,21 @@ button.primary{background:var(--accent);color:white}button.primary:hover:not(:di
 .app.phone.phone-minimal .editor-toolbar .title{order:0;flex:1;flex-basis:0}
 .app.phone.phone-minimal .editor-toolbar button{flex-shrink:0}
 .settings-panel input[type=text],.settings-panel select{min-width:0;max-width:62%;color:var(--fg);background:var(--bg);border:1px solid var(--border);padding:5px}
+/* Quiet editor-style chrome; controls stay visible and accessible. */
+.activity{background:var(--top);padding:0;gap:0;width:46px}
+.activity button{width:100%;height:46px;display:grid;place-items:center;border-radius:0;border:0;border-left:2px solid transparent;color:var(--muted);padding:0}
+.activity button.selected{background:var(--panel);border-left-color:var(--accent);color:var(--fg)}
+.activity svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.sidebar .section-title{font-size:12px;letter-spacing:.03em;border-bottom:1px solid var(--border)}
+.sidebar-resize{width:4px;background:transparent}
+.book-name.selected,.chapter-row.selected{border-left:2px solid var(--accent);border-radius:0;background:var(--border)}
+.editor-toolbar .title{padding:5px 8px;color:var(--fg);border-bottom:1px solid var(--accent)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.reader{padding:var(--page-margin,24px)}
+.app.phone .reader,.compact .reader{padding:min(var(--page-margin,24px),18px)}
+.line .reader{padding:4px min(var(--page-margin,24px),14px)}
+.reader-paragraph{display:block;white-space:pre-wrap;min-height:1em}
+.settings-panel input[type=color]{width:70px;height:32px;border:1px solid var(--border);background:var(--panel)}
+.source-tools input[type=number]{width:60px}
+.book-tools details small{display:block;overflow-wrap:anywhere}
+@media(max-width:480px){.activity{width:34px}.activity button{height:38px}.activity svg{width:18px;height:18px}}

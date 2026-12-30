@@ -52,3 +52,12 @@ describe('online maintenance',()=>{
   expect(cacheTargets(b,20)).toEqual([]);expect(b.chapters[1]!.text).toBe('read')
  })
 })
+
+it('supports bounded cache ranges, leaves already cached chapters alone',()=>{
+ const b=create('a',Array.from({length:800},(_,i)=>String(i)))
+ b.chapters[5]!.cached=true
+ const targets=cacheTargets(b,900,4,799)
+ expect(targets).toHaveLength(500);expect(targets.slice(0,3)).toEqual([4,6,7])
+ expect(cacheTargets(b,10,20,10)).toEqual([])
+ expect(cacheTargets(b,10,NaN,20)).toEqual([])
+})

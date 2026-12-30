@@ -2,6 +2,8 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { initialState, bookProgress, type Book, type SearchResult, type Source, type Layout, type Bookmark, type ReadingHistoryEntry, type State, type Chapter } from './models'
 import BookShelf from './BookShelf.vue'
+import ReaderBody from './ReaderBody.vue'
+import {failureCategory,type FailureCategory} from './networkRetry'
 import gplLicense from '../LICENSE?raw'
 import thirdParty from '../THIRD_PARTY_NOTICES.md?raw'
 const licenseTexts=import.meta.glob('../LICENSES/*.txt',{eager:true,query:'?raw',import:'default'}) as Record<string,string>
@@ -67,7 +69,9 @@ const searchTotalPages=computed(()=>Math.max(1,Math.ceil(groupedResults.value.le
 const resultPage=computed(()=>groupedResults.value.slice((searchPage.value-1)*40,searchPage.value*40))
 watch(searchTotalPages,page=>{searchPage.value=Math.min(page,searchPage.value)})
 const maintenance=ref(''),maintenanceError=ref(''), switchCandidates=ref<SearchResult[]>([]),switchFor=ref(''),switchChecked=ref(0),switchTotal=ref(0)
-const cacheDone=ref(0),cacheTotal=ref(0),cacheLimit=ref(20)
+const cacheDone=ref(0),cacheTotal=ref(0),cacheLimit=ref(20),cacheMode=ref<'current'|'all'|'range'>('current'),cacheFrom=ref(1),cacheTo=ref(100),cacheFailed=ref(0),cacheIssues=ref<string[]>([])
+const healthDone=ref(0),healthTotal=ref(0),healthPassed=ref(0),healthEmpty=ref(0),healthFailed=ref(0)
+const healthLabel:Record<FailureCategory,string>={timeout:'超时',network:'网络',http:'HTTP',policy:'规则边界',rule:'解析',other:'其他'}
 let maintenanceGeneration=0
 const busy = ref(false), loadingChapter = ref(false), chapterError = ref('')
 const renderIndices=ref<number[]>([]),paging=ref(false),pagingError=ref(''),pagingDirection=ref<1|-1>(1)
@@ -132,7 +136,7 @@ const findInput=ref<HTMLInputElement>()
 const bookmarkLabel=ref(''),textQuery=ref(''),textMatches=ref<TextMatch[]>([]),textSearching=ref(false),textFindStatus=ref(''),textFor=ref('')
 let textGeneration=0
 watch(()=>book.value?.id,()=>{textGeneration++;textSearching.value=false;textMatches.value=[];textFindStatus.value='';textFor.value=''})
-const readerStyle=computed(()=>({fontSize:state.value.settings.fontSize+'px',lineHeight:state.value.settings.lineHeight,fontFamily:fontCss(state.value.settings.font,state.value.settings.systemFont),'--reader-width':state.value.settings.readerWidth+'px'}))
+const readerStyle=computed(()=>({fontSize:state.value.settings.fontSize+'px',lineHeight:state.value.settings.lineHeight,fontFamily:fontCss(state.value.settings.font,state.value.settings.systemFont),'--reader-width':state.value.settings.readerWidth+'px','--paragraph-gap':state.value.settings.paragraphSpacing+'px','--page-margin':state.value.settings.pageMargin+'px',color:state.value.settings.customColors?state.value.settings.readerForeground:undefined,backgroundColor:state.value.settings.customColors?state.value.settings.readerBackground:undefined}))
 const cachedCount=computed(()=>book.value?.chapters.filter(hasBody).length??0)
 const progress = computed(() => book.value ? bookProgress(book.value) : 0)
 const enabledCount = computed(() => state.value.sources.filter(s => s.enabled && !s.problems.length).length)
@@ -250,7 +254,7 @@ async function ensureChapterText(b:Book,index:number):Promise<void>{
     if(b.kind==='local')throw new Error('本地正文缺失，请从备份恢复')
     const source=currentSource(b.sourceId)
     if(!source)throw new Error('书源不存在，已缓存章节仍可阅读')
-    const content=await loadChapter(source,c,fetchHtml,b.chapters[index+1]?.url,knownChapterUrls(b))
+    const content=await loadChapter(source,c,(o,u,r)=>fetchHtml(o,u,r,()=>state.value.books.includes(b)&&b.chapters.includes(c)&&currentSource(b.sourceId)===source),b.chapters[index+1]?.url,knownChapterUrls(b))
     if(!state.value.books.includes(b)||!b.chapters.includes(c)||currentSource(b.sourceId)!==source)throw new Error('书籍或书源已变更，请重试')
     if(!content)throw new Error('未获取到正文')
     c.text=content;loadedBodies.set(c,b)
@@ -339,7 +343,7 @@ function toggleAutoScroll(){
 function stopOnBlur(){stopAutoScroll('窗口失焦，自动滚屏暂停')}
 function onVisibility(){if(document.hidden)stopAutoScroll('已离开阅读窗口，自动滚屏暂停')}
 async function chooseBook(b: Book, id?: string, keep = true,recordSession=true) {
-  if(book.value!==b||screen.value!=='reader')finishHistory()
+  if(book.value!==b||screen.value!=='reader'){updateScroll(false);finishHistory()}
   stopAutoScroll()
   const generation = ++selectionGeneration
   screen.value = 'reader'
@@ -499,13 +503,39 @@ function recordHealth(source:Source,started:number,found:SearchResult[]|undefine
   if(currentSource(source.id)!==source)return
   source.health={checkedAt:Date.now(),durationMs:Math.max(0,Math.round(performance.now()-started)),
     outcome:found?(found.length?'result':'empty'):'error',count:found?.length??0,
-    message:error===undefined?undefined:String(error instanceof Error?error.message:error).slice(0,300)}
+    category:error===undefined?undefined:failureCategory(error),message:error===undefined?undefined:String(error instanceof Error?error.message:error).slice(0,300)}
 }
 function bulkEnable(enabled:boolean){
   const selection=[...compatibleFiltered.value]
   for(const s of selection)s.enabled=enabled
   status.value=(enabled?'启用':'停用')+'当前筛选的 '+selection.length+' 个静态兼容书源'
   persist()
+}
+async function batchHealth(){
+  const key=testKeyword.value.trim()
+  if(!key){status.value='请输入测试关键词';return}
+  if(editorBusy())return
+  const candidates=compatibleFiltered.value.slice(0,30)
+  if(!candidates.length)return
+  if(!window.confirm('检查当前筛选前 '+candidates.length+' 个兼容源的公开搜索响应？不会自动启用或下载正文。请只测试有权访问的书源。'))return
+  const g=startMaintenance('书源健康检测');if(!g)return
+  healthDone.value=healthPassed.value=healthEmpty.value=healthFailed.value=0;healthTotal.value=candidates.length
+  let index=0
+  const active=()=>g===maintenanceGeneration
+  async function worker(){
+    while(active()&&index<candidates.length){
+      const source=candidates[index++]!,start=performance.now()
+      try{
+        const found=await searchSource({...source,enabled:true},key,(o,u,r)=>fetchHtml(o,u,r,active))
+        if(active()&&currentSource(source.id)===source){recordHealth(source,start,found);if(found.length)healthPassed.value++;else healthEmpty.value++}
+      }catch(e){if(active()&&currentSource(source.id)===source){recordHealth(source,start,undefined,e);healthFailed.value++}}
+      finally{if(active())healthDone.value++}
+    }
+  }
+  try{
+    await Promise.all(Array.from({length:Math.min(2,candidates.length)},worker))
+    if(active())status.value='书源检测：有结果 '+healthPassed.value+'，无结果 '+healthEmpty.value+'，失败 '+healthFailed.value+'（仅搜索）'
+  }finally{finishMaintenance(g)}
 }
 async function testSource(source:Source){
   const key=testKeyword.value.trim()
@@ -661,7 +691,7 @@ async function search() {
     while (generation === searchGeneration && !searchCapped.value && index < active.length) {
       const src = active[index++]!,started=performance.now()
       try {
-        const found = await searchSourcePages(src,word,fetchHtml,pagesPerSource.value,()=>generation===searchGeneration&&!searchCapped.value)
+        const found = await searchSourcePages(src,word,(o,u,r)=>fetchHtml(o,u,r,()=>generation===searchGeneration&&!searchCapped.value),pagesPerSource.value,()=>generation===searchGeneration&&!searchCapped.value)
         if(generation===searchGeneration){
           const available=3000-results.value.length
           results.value.push(...found.results.slice(0,available))
@@ -692,11 +722,11 @@ async function addOnline(result: SearchResult) {
 }
 
 function startMaintenance(label:string){
-  if(maintenance.value||busy.value||searching.value||testingSourceId.value)return 0
+  if(maintenance.value||busy.value||searching.value||testingSourceId.value||backupBusy.value||updateBusy.value)return 0
   maintenance.value=label;maintenanceError.value='';return ++maintenanceGeneration
 }
 function stopMaintenance(){
-  maintenanceGeneration++;maintenance.value='';status.value='停止后续操作，已完成的缓存保留'
+  maintenanceGeneration++;maintenance.value='';status.value='停止后续操作，已保存的缓存保留；在途请求可能完成'
 }
 function stillCurrent(b:Book,g:number,src?:Source){
   return g===maintenanceGeneration&&state.value.books.includes(b)&&(!src||currentSource(src.id)===src)
@@ -732,7 +762,7 @@ async function findSwitchSources(){
     while(stillCurrent(b,g)&&index<sources.length){
       const source=sources[index++]!
       try{
-        const found=await searchSource(source,b.title,fetchHtml)
+        const found=await searchSource(source,b.title,(o,u,r)=>fetchHtml(o,u,r,()=>stillCurrent(b,g,source)))
         if(stillCurrent(b,g,source))switchCandidates.value.push(...found.filter(r=>matchesKnownBook(b,r)))
       }catch{/* A failing alternative does not change the current source. */}
       finally{if(stillCurrent(b,g))switchChecked.value++}
@@ -765,19 +795,49 @@ async function changeSource(result:SearchResult){
     status.value='换源成功，已匹配原章节；未混用旧正文'
   }catch(e){maintenanceFailure(g,e)}finally{finishMaintenance(g)}
 }
+async function flushCacheWrites(){
+  persist()
+  for(let i=0;writing&&i<300;i++)await new Promise(resolve=>setTimeout(resolve,100))
+  if(writing||snapshotFailed||savingError.value)throw new Error('缓存未安全写入，请检查本地存储；已停止剩余任务')
+}
 async function downloadCache(){
   const b=book.value;if(!b||b.kind!=='online')return
+  const src=currentSource(b.sourceId);if(!src||!src.enabled||src.problems.length){maintenanceError.value='书源不可用，已缓存章节仍可离线阅读';return}
+  const start=cacheMode.value==='current'?undefined:cacheMode.value==='all'?0:cacheFrom.value-1
+  const end=cacheMode.value==='range'?cacheTo.value-1:undefined
+  const targets=cacheTargets(b,cacheLimit.value,start,end)
+  if(!targets.length){status.value='所选范围没有待缓存章节';return}
+  if(!window.confirm('缓存所选范围 '+targets.length+' 个缺失章节？仅访问现有书源，已缓存章节不会重复获取。'))return
   const g=startMaintenance('缓存章节');if(!g)return
-  const targets=cacheTargets(b,cacheLimit.value)
-  cacheDone.value=0;cacheTotal.value=targets.length
+  cacheDone.value=cacheFailed.value=0;cacheIssues.value=[];cacheTotal.value=targets.length
+  const loaded:Chapter[]=[]
+  const active=()=>stillCurrent(b,g,src)
+  const flush=async()=>{
+    if(!loaded.length)return
+    await flushCacheWrites()
+    if(!active())return
+    const count=loaded.filter(c=>c.cached===true).length
+    if(count!==loaded.length)throw Error('缓存写入确认不完整')
+    cacheDone.value+=count;loaded.length=0
+  }
   try{
     for(const i of targets){
-      if(!stillCurrent(b,g))break
-      await ensureChapterText(b,i)
-      if(!stillCurrent(b,g))break
-      cacheDone.value++;scheduleFullSave()
+      if(!active())break
+      try{
+        await ensureChapterText(b,i)
+        if(!active())break
+        loaded.push(b.chapters[i]!)
+      }catch(e){
+        if(!active())break
+        const msg=String(e instanceof Error?e.message:e)
+        if(/192 MiB|保存失败|存储|缓存身份/.test(msg))throw e
+        cacheFailed.value++;if(cacheIssues.value.length<20)cacheIssues.value.push(b.chapters[i]!.title+'：'+msg)
+      }
+      if(loaded.length>=8)await flush()
+      // Stop on consecutive rate-limit/access restriction rather than hammering.
+      if(cacheIssues.value.length&&/HTTP (401|403|429)\b/.test(cacheIssues.value.at(-1)!))break
     }
-    if(stillCurrent(b,g))status.value='已缓存 '+cacheDone.value+' 章；可离线阅读'
+    if(active()){await flush();if(active())status.value='缓存已确认写入 '+cacheDone.value+' 章；失败 '+cacheFailed.value+' 章，未缓存章节可稍后重试'}
   }catch(e){maintenanceFailure(g,e)}finally{finishMaintenance(g)}
 }
 function clearCache(){
@@ -989,10 +1049,10 @@ onUnmounted(() => {
       @import="fileInput?.click()" @group="setBookGroup" @sources="openWorkspace('sources')" @search="openWorkspace('search')" />
     <div v-else class="workarea">
       <nav v-if="!phoneMode&&state.settings.layout==='workbench'" class="activity">
-        <button @click="tab='library'" :class="{selected:tab==='library'}" title="书籍与章节">📚</button>
-        <button @click="tab='sources'" :class="{selected:tab==='sources'}" title="书源">⌘</button>
-        <button @click="tab='search'" :class="{selected:tab==='search'}" title="搜索">⌕</button>
-        <button @click="tab='find'" :class="{selected:tab==='find'}" title="书签与正文检索">☆</button>
+        <button @click="tab='library'" :class="{selected:tab==='library'}" title="书籍与章节" aria-label="书籍与章节"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h6v16H3z M10 4h5v16h-5z M16 5l4-1 4 15-4 1z"/></svg></button>
+        <button @click="tab='sources'" :class="{selected:tab==='sources'}" title="书源" aria-label="书源"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16 M4 12h16 M4 18h16 M2 6h0 M2 12h0 M2 18h0"/></svg></button>
+        <button @click="tab='search'" :class="{selected:tab==='search'}" title="搜索" aria-label="搜索"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3a7 7 0 1 0 0 14a7 7 0 0 0 0-14 M15 15l6 6"/></svg></button>
+        <button @click="tab='find'" :class="{selected:tab==='find'}" title="书签与正文检索" aria-label="书签与正文检索"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-6-4-6 4z"/></svg></button>
       </nav>
       <aside v-if="!phoneMode&&state.settings.layout==='workbench'" class="sidebar">
         <template v-if="tab==='library'">
@@ -1006,8 +1066,10 @@ onUnmounted(() => {
             <div class="section-title">在线书籍管理</div>
             <small>{{currentSource(book.sourceId)?.name||'原书源已移除'}} · 缓存 {{cachedCount}}/{{book.chapters.length}} 章</small>
             <div class="source-tools"><button :disabled="!!maintenance||busy" @click="refreshCurrent">刷新目录</button><button :disabled="!!maintenance||busy" @click="findSwitchSources">查找换源</button></div>
-            <div class="source-tools"><select v-model.number="cacheLimit" aria-label="缓存数量"><option :value="20">20 章</option><option :value="50">50 章</option><option :value="100">100 章</option></select><button :disabled="!!maintenance||busy" @click="downloadCache">缓存后续</button><button :disabled="!!maintenance||loadingChapter||paging" @click="clearCache">清理缓存</button></div>
-            <p v-if="maintenance" class="muted">{{maintenance}} <template v-if="maintenance==='查找换源'">{{switchChecked}}/{{switchTotal}}</template><template v-if="maintenance==='缓存章节'">{{cacheDone}}/{{cacheTotal}}</template> <button @click="stopMaintenance">取消</button></p>
+            <div class="source-tools"><select v-model="cacheMode" aria-label="缓存范围" :disabled="!!maintenance"><option value="current">当前章起</option><option value="all">从书首起</option><option value="range">指定范围</option></select><select v-model.number="cacheLimit" aria-label="缓存数量" :disabled="!!maintenance"><option :value="20">20 章</option><option :value="50">50 章</option><option :value="100">100 章</option><option :value="500">500 章</option></select><button :disabled="!!maintenance||busy" @click="downloadCache">开始缓存</button><button :disabled="!!maintenance||loadingChapter||paging" @click="clearCache">清理缓存</button></div>
+            <div v-if="cacheMode==='range'" class="source-tools"><label>起 <input v-model.number="cacheFrom" aria-label="缓存起始章节" type="number" min="1" :max="book.chapters.length"></label><label>止 <input v-model.number="cacheTo" aria-label="缓存结束章节" type="number" min="1" :max="book.chapters.length"></label></div>
+            <details v-if="cacheIssues.length"><summary>缓存失败 {{cacheFailed}} 章</summary><small v-for="issue in cacheIssues" :key="issue">{{issue}}</small></details>
+            <p v-if="maintenance" class="muted">{{maintenance}} <template v-if="maintenance==='查找换源'">{{switchChecked}}/{{switchTotal}}</template><template v-if="maintenance==='缓存章节'">{{cacheDone}}/{{cacheTotal}} 已落盘 · {{cacheFailed}} 失败</template> <button @click="stopMaintenance">取消</button></p>
             <p v-if="maintenanceError" class="error">{{maintenanceError}}</p>
             <div v-if="switchFor===book.id&&switchCandidates.length">
               <small>同名同作者候选；选定后仍需确认章节身份</small>
@@ -1030,12 +1092,13 @@ onUnmounted(() => {
           <input v-model="sourceFilter" aria-label="筛选书源" placeholder="筛选书源名称／分组" style="width:100%">
           <div class="source-tools">
             <select v-model="sourceGroup" aria-label="书源分组"><option value="">全部分组</option><option v-for="g in groups" :key="g.id" :value="g.id">{{g.label}} ({{g.count}})</option></select>
-            <select v-model="sourceState" aria-label="书源状态"><option value="all">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option><option value="unsupported">不兼容</option></select>
+            <select v-model="sourceState" aria-label="书源状态"><option value="all">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option><option value="unsupported">不兼容</option><option value="healthy">搜索有结果</option><option value="failed">搜索失败</option><option value="empty">搜索无结果</option><option value="untested">未检测</option></select>
             <button :disabled="!compatibleFiltered.length||!!maintenance" @click="bulkEnable(true)">启用筛选 ({{compatibleFiltered.length}})</button>
             <button :disabled="!compatibleFiltered.length||!!maintenance" @click="bulkEnable(false)">停用筛选 ({{compatibleFiltered.length}})</button>
           </div>
           <div class="source-tools"><label>重复源 <select v-model="duplicatePolicy" aria-label="重复源导入策略"><option value="skip">跳过</option><option value="replace">更新</option></select></label><small>仅更改本地列表</small></div>
-          <input v-model="testKeyword" aria-label="单源测试关键词" placeholder="单源测试关键词" style="width:100%">
+          <input v-model="testKeyword" aria-label="单源测试关键词" placeholder="单源／批量检测关键词" style="width:100%">
+          <div class="source-tools"><button :disabled="editorBusy()||!compatibleFiltered.length" @click="batchHealth">检测筛选前 {{Math.min(30,compatibleFiltered.length)}} 个</button><button v-if="maintenance==='书源健康检测'" @click="stopMaintenance">停止检测</button><small v-if="healthTotal">{{healthDone}}/{{healthTotal}} · 有结果 {{healthPassed}} · 空 {{healthEmpty}} · 失败 {{healthFailed}}</small></div>
           <div v-if="sourceTotalPages>1" class="section-title"><button :disabled="sourcePage<=1" @click="sourcePage--">上一页</button><small>{{sourcePage}} / {{sourceTotalPages}}</small><button :disabled="sourcePage>=sourceTotalPages" @click="sourcePage++">下一页</button></div>
           <article v-for="s in visibleSources" :key="s.id" class="source-row">
             <div><label><input type="checkbox" v-model="s.enabled" @change="persist" :disabled="!!s.problems.length||!!maintenance"> {{s.name}}</label><span><button :disabled="editorBusy()" @click="openSourceEditor(s)">编辑</button><button :disabled="editorBusy()" @click="deleteSource(s)">×</button></span></div>
@@ -1044,9 +1107,9 @@ onUnmounted(() => {
             <div class="source-tools">
               <small v-if="s.health">最近搜索：{{s.health.outcome==='result'?'返回 '+s.health.count+' 条':s.health.outcome==='empty'?'无结果':'失败'}} · {{s.health.durationMs}}ms</small>
               <small v-else>{{s.problems.length?'静态不兼容':'静态通过／未实际搜索'}}</small>
-              <button :disabled="!!s.problems.length||!!testingSourceId||searching" @click="testSource(s)">{{testingSourceId===s.id?'测试中…':'单源测试'}}</button>
+              <button :disabled="!!s.problems.length||editorBusy()" @click="testSource(s)">{{testingSourceId===s.id?'测试中…':'单源测试'}}</button>
             </div>
-            <small v-if="s.health?.message" class="error">{{s.health.message}}</small>
+            <small v-if="s.health?.message" class="error">{{healthLabel[s.health.category||'other']}} · {{s.health.message}}</small>
             <details v-if="diagnosticSourceId===s.id&&diagnosticResults.length"><summary>选择合法样本检测详情/目录/正文</summary>
               <div v-for="r in diagnosticResults" :key="r.url" class="source-tools"><small>{{r.title}} · {{r.author}}</small><button :disabled="editorBusy()" @click="testFullChain(s,r)">检测链路</button></div>
             </details>
@@ -1064,7 +1127,7 @@ onUnmounted(() => {
           </div>
           <div class="source-tools"><label>每源搜索页数 <select v-model.number="pagesPerSource" aria-label="每源搜索页数" :disabled="searching"><option :value="1">1 页</option><option :value="2">2 页</option><option :value="3">3 页</option></select></label></div>
           <p class="muted">{{availableSearchChildren}} 个启用候选 · 本次最多 {{searchLimit?Math.min(searchLimit,availableSearchChildren):availableSearchChildren}} 个</p>
-          <form @submit.prevent="search" class="search"><input v-model="query" placeholder="书名／作者"><button :disabled="searching||!!testingSourceId">搜索</button></form>
+          <form @submit.prevent="search" class="search"><input v-model="query" placeholder="书名／作者"><button :disabled="editorBusy()">搜索</button></form>
           <button v-if="searching" @click="cancelSearch">取消</button>
           <p class="muted">{{searchDone}}/{{searchTotal}} 已搜索 · {{groupedResults.length}} 组书籍 · {{errors.length}} 个源异常 <template v-if="searchCapped">· 已达结果上限</template></p>
           <div v-if="searchTotalPages>1" class="section-title"><button :disabled="searchPage<=1" @click="searchPage--">上一页</button>{{searchPage}} / {{searchTotalPages}}<button :disabled="searchPage>=searchTotalPages" @click="searchPage++">下一页</button></div>
@@ -1109,7 +1172,7 @@ onUnmounted(() => {
           <template v-else-if="visibleChapters.length && book">
             <section v-for="{index,c} in visibleChapters" :key="book.id+':'+c.id" class="reader-chapter" :data-chapter-index="index">
               <div v-if="state.settings.continuous" class="reader-chapter-title">{{c.title}}</div>
-              <article class="text" >{{c.text}}</article>
+              <ReaderBody :text="c.text" :spacing="state.settings.paragraphSpacing"/>
             </section>
             <p v-if="paging" class="muted chapter-tail">正在预加载章节…</p>
             <p v-if="pagingError" class="error chapter-tail">{{pagingError}} <button @click="loadAdjacent(pagingDirection,true)">重试</button></p>
@@ -1150,6 +1213,11 @@ onUnmounted(() => {
         <small v-if="fontsBusy">正在读取系统字体…</small><small v-else-if="fontsMessage">{{fontsMessage}}</small>
         <label>字号 <input aria-label="设置字号" type="number" min="12" max="36" :value="state.settings.fontSize" @change="changeSettings({fontSize:Number(($event.target as HTMLInputElement).value)})"></label>
         <label>行距 <input aria-label="设置行距" type="number" min="1.2" max="2.8" step=".1" :value="state.settings.lineHeight" @change="changeSettings({lineHeight:Number(($event.target as HTMLInputElement).value)})"></label>
+        <label>段距 (px) <input aria-label="设置段距" type="number" min="0" max="24" :value="state.settings.paragraphSpacing" @change="changeSettings({paragraphSpacing:Number(($event.target as HTMLInputElement).value)})"></label>
+        <label>页边距 (px) <input aria-label="设置页边距" type="number" min="4" max="64" :value="state.settings.pageMargin" @change="changeSettings({pageMargin:Number(($event.target as HTMLInputElement).value)})"></label>
+        <label><input type="checkbox" :checked="state.settings.customColors" @change="changeSettings({customColors:($event.target as HTMLInputElement).checked})"> 自定义正文配色</label>
+        <label v-if="state.settings.customColors">正文颜色 <input aria-label="正文颜色" type="color" :value="state.settings.readerForeground" @change="changeSettings({readerForeground:($event.target as HTMLInputElement).value})"></label>
+        <label v-if="state.settings.customColors">背景颜色 <input aria-label="背景颜色" type="color" :value="state.settings.readerBackground" @change="changeSettings({readerBackground:($event.target as HTMLInputElement).value})"></label>
         <label v-if="!phoneMode">侧栏宽度 <input aria-label="设置侧栏宽度" type="number" min="220" max="520" step="20" :value="state.settings.sidebarWidth" @change="changeSettings({sidebarWidth:Number(($event.target as HTMLInputElement).value)})"></label>
         <label v-if="!phoneMode">正文宽度 <input aria-label="设置正文宽度" type="number" min="480" max="1400" step="40" :value="state.settings.readerWidth" @change="changeSettings({readerWidth:Number(($event.target as HTMLInputElement).value)})"></label>
         <div class="section-title">手机阅读窗口（逻辑像素）</div>
@@ -1161,11 +1229,11 @@ onUnmounted(() => {
         <label>自动滚屏速度(px/s) <input aria-label="滚屏速度" type="number" min="10" max="180" step="5" :value="state.settings.autoScrollSpeed" @change="changeSettings({autoScrollSpeed:Number(($event.target as HTMLInputElement).value)})"></label>
         <label><input type="checkbox" :checked="state.settings.shortcuts" @change="changeSettings({shortcuts:($event.target as HTMLInputElement).checked})"> 启用应用内阅读快捷键</label>
         <p class="muted">Alt+←/→ 切章；PageUp/PageDown 滚动；Ctrl+F 检索；Ctrl+B 切换精简阅读；Esc 恢复精简或手机窗口。仅应用内生效。</p>
-        <button @click="changeSettings({fontSize:17,lineHeight:1.8,readerWidth:840,font:'mono',systemFont:'',phoneMinimal:true,phonePosition:undefined,theme:'dark',shortcuts:true,autoScrollSpeed:45,sidebarWidth:280,phoneWidth:390,phoneHeight:720})">恢复默认排版</button>
+        <button @click="changeSettings({fontSize:17,lineHeight:1.8,readerWidth:840,font:'mono',systemFont:'',phoneMinimal:true,phonePosition:undefined,paragraphSpacing:0,pageMargin:24,customColors:false,readerForeground:'#d4d4d4',readerBackground:'#1e1e1e',theme:'dark',shortcuts:true,autoScrollSpeed:45,sidebarWidth:280,phoneWidth:390,phoneHeight:720})">恢复默认排版</button>
       </section>
     </div>
     <div v-if="showAbout" class="about-overlay" @click.self="!updateBusy&&(showAbout=false)">
-      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.7 · GPL-3.0 <button :disabled="updateBusy" @click="showAbout=false">关闭 ×</button></div>
+      <section class="about-panel" role="dialog" aria-label="关于 ZRead"><div class="section-title">ZRead 0.3.8 · GPL-3.0 <button :disabled="updateBusy" @click="showAbout=false">关闭 ×</button></div>
         <p>对应源代码：github.com/zeng865170091/ZRead（构建记录标注提交版本）。</p>
         <div class="section-title">免安装在线更新</div>
         <div class="source-tools"><button :disabled="updateBusy" @click="inspectUpdate">检查更新</button><button v-if="updateInfo?.status==='available'" :disabled="updateBusy||editorBusy()" @click="installUpdate">下载并更新 {{updateInfo.version}}</button></div>

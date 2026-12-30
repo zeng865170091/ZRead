@@ -1,3 +1,4 @@
+import {withReadRetry} from './networkRetry'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { initialState, type State,type Book,type Chapter } from './models'
 import { recheckSource } from './sources'
@@ -99,7 +100,7 @@ export async function loadChapterBody(book:Pick<Book,'id'|'sourceId'>,chapter:Pi
     request.onsuccess=()=>resolve(typeof request.result==='string'?request.result:undefined);request.onerror=()=>reject(request.error)
   })
 }
-export async function fetchHtml(origin: string, url: string,request?:RequestOptions): Promise<string> {
+export async function fetchHtml(origin: string, url: string,request?:RequestOptions,active=()=>true): Promise<string> {
   if (!isTauri()) throw new Error('浏览器预览只支持离线阅读；在线书源请使用桌面版')
-  return invoke<string>('fetch_html', { origin, url, request })
+  return withReadRetry(()=>invoke<string>('fetch_html', { origin, url, request }),request,active)
 }

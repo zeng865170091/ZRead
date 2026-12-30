@@ -5,7 +5,7 @@ export interface Book {
   sourceId?: string; url?: string; chapters: Chapter[]; lastReadAt?: number; group?:string; bookmarks?:Bookmark[];
   position: { chapterId: string; ratio: number; anchor?: 'section'|'text'; offset?:number };
 }
-export interface SourceHealth {checkedAt:number;durationMs:number;outcome:'result'|'empty'|'error';count:number;message?:string}
+export interface SourceHealth {checkedAt:number;durationMs:number;outcome:'result'|'empty'|'error';count:number;message?:string;category?:'timeout'|'network'|'http'|'rule'|'policy'|'other'}
 export interface SourceDiagnostic {checkedAt:number;durationMs:number;title:string;stages:{stage:'detail'|'toc'|'content';outcome:'ok'|'error';summary:string}[]}
 export interface Source {
   id: string; name: string; group: string; origin: string; enabled: boolean;
@@ -18,11 +18,11 @@ export type ReaderTheme = 'dark'|'light'|'warm'
 export interface ReadingHistoryEntry {id:string;bookId:string;sourceId?:string;title:string;chapterTitle:string;position:Book['position'];openedAt:number}
 export interface State {
   version: 1; books: Book[]; sources: Source[]; activeBookId: string; history:ReadingHistoryEntry[];
-  settings: { layout: Layout; theme: ReaderTheme; fontSize: number; lineHeight: number; continuous: boolean; font:ReaderFont; readerWidth:number; shortcuts:boolean; autoScrollSpeed:number; sidebarWidth:number; phoneWidth:number;phoneHeight:number;phonePosition?:{x:number;y:number};systemFont:string;phoneMinimal:boolean };
+  settings: { layout: Layout; theme: ReaderTheme; fontSize: number; lineHeight: number; continuous: boolean; font:ReaderFont; readerWidth:number; shortcuts:boolean; autoScrollSpeed:number; sidebarWidth:number; phoneWidth:number;phoneHeight:number;phonePosition?:{x:number;y:number};systemFont:string;phoneMinimal:boolean;paragraphSpacing:number;pageMargin:number;customColors:boolean;readerForeground:string;readerBackground:string };
 }
 export const initialState = (): State => ({
   version: 1, books: [], sources: [], activeBookId: '',history:[],
-  settings: { layout: 'workbench', theme: 'dark', fontSize: 17, lineHeight: 1.8, continuous: true, font:'mono',readerWidth:840,shortcuts:true,autoScrollSpeed:45,sidebarWidth:280,phoneWidth:390,phoneHeight:720,systemFont:"",phoneMinimal:true }
+  settings: { layout: 'workbench', theme: 'dark', fontSize: 17, lineHeight: 1.8, continuous: true, font:'mono',readerWidth:840,shortcuts:true,autoScrollSpeed:45,sidebarWidth:280,phoneWidth:390,phoneHeight:720,systemFont:"",phoneMinimal:true,paragraphSpacing:0,pageMargin:24,customColors:false,readerForeground:"#d4d4d4",readerBackground:"#1e1e1e" }
 })
 
 export function bookProgress(book: Book): number {

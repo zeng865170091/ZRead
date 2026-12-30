@@ -40,10 +40,16 @@ export function switchBookSource(old:Book,next:Book):Book{
   return {...next,id:old.id,lastReadAt:old.lastReadAt,group:old.group,bookmarks,chapters:next.chapters.map(c=>({...c,text:undefined,cached:undefined,cachedBytes:undefined})),
     position:{chapterId:matches[0]!.id,ratio:0,anchor:'section'}}
 }
-export function cacheTargets(book:Book,limit:number):number[]{
+export const MAX_CACHE_BATCH=500
+export function cacheTargets(book:Book,limit:number,start?:number,end?:number):number[]{
   if(book.kind!=='online'||!Number.isInteger(limit)||limit<1)return []
   const current=Math.max(0,book.chapters.findIndex(c=>c.id===book.position.chapterId))
-  return book.chapters.flatMap((c,i)=>i>=current&&!hasBody(c)?[i]:[]).slice(0,Math.min(limit,100))
+  const from=start===undefined?current:Math.max(0,Math.floor(start))
+  const to=end===undefined?book.chapters.length-1:Math.min(book.chapters.length-1,Math.floor(end))
+  if(!Number.isFinite(from)||!Number.isFinite(to)||from>to)return []
+  const result:number[]=[]
+  for(let i=from;i<=to&&result.length<Math.min(limit,MAX_CACHE_BATCH);i++)if(!hasBody(book.chapters[i]!))result.push(i)
+  return result
 }
 export function clearOnlineCache(book:Book,keep:Set<string>):number{
   if(book.kind!=='online')return 0

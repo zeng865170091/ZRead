@@ -304,7 +304,7 @@ async fn fetch_html(origin: String, url: String, request:Option<serde_json::Valu
     let host = url.host_str().unwrap().to_owned();
     let port = url.port_or_known_default().ok_or("端口无效")?;
     let addresses = tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host((host.as_str(),port)))
-        .await.map_err(|_|"DNS 查询超时")?.map_err(|e| e.to_string())?
+        .await.map_err(|_|"DNS 查询超时")?.map_err(|_| "DNS 查询失败")?
         .collect::<Vec<SocketAddr>>();
     // 基础版只访问经过验证的公网 IPv4；固定已验证地址，防止第二次解析指向私网。
     let mut public = Vec::new();
@@ -322,7 +322,7 @@ async fn fetch_html(origin: String, url: String, request:Option<serde_json::Valu
         .build().map_err(|e| e.to_string())?;
     let mut builder=client.request(method,url).headers(headers);
     if let Some(body)=body{builder=builder.body(body);}
-    let mut response = builder.send().await.map_err(|e| e.to_string())?;
+    let mut response = builder.send().await.map_err(|e| if e.is_timeout(){"请求超时"}else if e.is_connect(){"连接失败"}else{"请求失败"})?;
     if !response.status().is_success() {return Err(format!("HTTP {}（暂不支持重定向或登录）",response.status()));}
     let content_type = response.headers().get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
@@ -331,7 +331,7 @@ async fn fetch_html(origin: String, url: String, request:Option<serde_json::Valu
     }
     if response.content_length().is_some_and(|len|len > MAX_HTML as u64) { return Err("响应超过 2 MiB".into()); }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e|e.to_string())? {
+    while let Some(chunk) = response.chunk().await.map_err(|e|if e.is_timeout(){"读取响应超时"}else{"读取响应失败"})? {
         if bytes.len()+chunk.len()>MAX_HTML {return Err("响应超过 2 MiB".into());}
         bytes.extend_from_slice(&chunk);
     }

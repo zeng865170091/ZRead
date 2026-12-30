@@ -1,4 +1,5 @@
 import type {Book,ReadingHistoryEntry} from './models'
+import {locateParagraph} from './readerParagraphs'
 export const MAX_HISTORY=200
 export function makeHistory(book:Book,openedAt=Date.now(),id:string=crypto.randomUUID()):ReadingHistoryEntry{
   return {id,bookId:book.id,sourceId:book.sourceId,title:book.title,chapterTitle:book.chapters.find(c=>c.id===book.position.chapterId)?.title??'未定位',position:{...book.position},openedAt}
@@ -18,24 +19,41 @@ function article(reader:HTMLElement,index:number):HTMLElement|null{
 /** Capture the character on the first visible line, without storing novel text
  * or relying on the old layout's pixel height. */
 export function captureTextOffset(reader:HTMLElement,index:number):number|undefined{
-  const el=article(reader,index),node=el?.firstChild
-  if(!el||!node||node.nodeType!==Node.TEXT_NODE)return undefined
+  const el=article(reader,index)
+  if(!el)return undefined
   const rect=el.getBoundingClientRect(),viewport=reader.getBoundingClientRect()
   if(rect.top>=viewport.top+8)return 0
   if(rect.bottom<=viewport.top+8)return undefined
   const x=Math.max(rect.left+2,viewport.left+2),y=Math.min(rect.bottom-1,viewport.top+10)
   const doc=reader.ownerDocument as Document & {caretRangeFromPoint?:(x:number,y:number)=>Range|null;caretPositionFromPoint?:(x:number,y:number)=>{offsetNode:Node;offset:number}|null}
   const range=doc.caretRangeFromPoint?.(x,y)
-  if(range?.startContainer===node)return range.startOffset
   const pos=doc.caretPositionFromPoint?.(x,y)
-  if(pos?.offsetNode===node)return pos.offset
-  return undefined
+  for(const candidate of [{node:range?.startContainer,offset:range?.startOffset},{node:pos?.offsetNode,offset:pos?.offset}]){
+    const node=candidate.node,offset=candidate.offset
+    if(!node||node.nodeType!==Node.TEXT_NODE||offset===undefined||!el.contains(node))continue
+    if(node.parentElement===el)return offset
+    const segment=node.parentElement?.closest<HTMLElement>('.reader-paragraph')
+    if(segment&&el.contains(segment))return Number(segment.dataset.start)+offset
+  }
+  // A viewport beginning in paragraph spacing anchors to the next actual text.
+  const next=[...el.querySelectorAll<HTMLElement>('.reader-paragraph')].find(p=>p.getBoundingClientRect().bottom>=y)
+  return next?Number(next.dataset.start):undefined
 }
 export function scrollToTextOffset(reader:HTMLElement,index:number,offset:number):boolean{
-  const el=article(reader,index),node=el?.firstChild
-  if(!node||node.nodeType!==Node.TEXT_NODE||!Number.isInteger(offset)||offset<0||offset>(node.textContent?.length??0))return false
+  const el=article(reader,index)
+  if(!el||!Number.isInteger(offset)||offset<0)return false
+  let node=el.firstChild,localOffset=offset
+  const segments=[...el.querySelectorAll<HTMLElement>('.reader-paragraph')]
+  if(segments.length){
+    const found=locateParagraph(segments.map(p=>({start:Number(p.dataset.start),end:Number(p.dataset.end)})),offset)
+    if(!found)return false
+    const segment=segments[found.index]!
+    node=segment.firstChild;localOffset=found.offset
+    if(!node){reader.scrollTop+=segment.getBoundingClientRect().top-reader.getBoundingClientRect().top-8;return true}
+  }
+  if(!node||node.nodeType!==Node.TEXT_NODE||localOffset>(node.textContent?.length??0))return false
   const range=reader.ownerDocument.createRange()
-  range.setStart(node,offset);range.setEnd(node,Math.min(node.textContent?.length??0,offset+1))
+  range.setStart(node,localOffset);range.setEnd(node,Math.min(node.textContent?.length??0,localOffset+1))
   const rect=range.getBoundingClientRect()
   if(!rect.height)return false
   reader.scrollTop+=rect.top-reader.getBoundingClientRect().top-8

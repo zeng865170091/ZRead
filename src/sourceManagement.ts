@@ -1,6 +1,6 @@
 import type {Source,SearchResult} from './models'
 
-export type SourceState='all'|'enabled'|'disabled'|'unsupported'
+export type SourceState='all'|'enabled'|'disabled'|'unsupported'|'healthy'|'failed'|'untested'|'empty'
 export const ALL_GROUPS=''
 export const UNGROUPED='__ungrouped__'
 export function groupsOf(source:Source):string[]{
@@ -21,6 +21,10 @@ export function filterSources(sources:Source[],query:string,group:string,state:S
     if(state==='enabled')return compatible&&source.enabled
     if(state==='disabled')return compatible&&!source.enabled
     if(state==='unsupported')return !compatible
+    if(state==='healthy')return compatible&&source.health?.outcome==='result'
+    if(state==='failed')return compatible&&source.health?.outcome==='error'
+    if(state==='empty')return compatible&&source.health?.outcome==='empty'
+    if(state==='untested')return compatible&&!source.health
     return true
   })
 }
